@@ -10,6 +10,7 @@ mod gitlab;
 mod metrics;
 mod models;
 mod pg;
+mod schedule;
 mod seed;
 mod store_ops;
 

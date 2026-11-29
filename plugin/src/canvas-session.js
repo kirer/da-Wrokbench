@@ -249,13 +249,10 @@
               platforms,
               briefed,
               prototypes: req.prototypeFiles?.length ?? 0,
-              // 开场白跟着当前身份走：负责人看评审排期，开发看认领开工，测试看结论。
+              // 开场白跟着当前身份走：负责人看排期，开发看认领开工，测试看结论。
               role: current.state?.currentUser?.activeRole ?? '',
               status: req.status ?? '',
               round: (req.versions ?? []).length,
-              reviewers: (req.reviewerIds ?? [])
-                .map(id => (current.state?.users ?? []).find(user => user.id === id)?.name ?? id)
-                .join('、'),
             }),
           }).then(() => {
             succeeded = true
@@ -310,9 +307,6 @@
             role: current.state?.currentUser?.activeRole ?? '',
             status: req.status ?? '',
             round: (req.versions ?? []).length,
-            reviewers: (req.reviewerIds ?? [])
-              .map(id => (current.state?.users ?? []).find(user => user.id === id)?.name ?? id)
-              .join('、'),
             upgrade: true,
           }),
         }).then(() => {

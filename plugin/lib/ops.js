@@ -416,7 +416,7 @@ export async function uploadDesignArtifacts(userId, folder, baseDir, requirement
   return { artifactIds, uploadedPaths, warnings }
 }
 
-// 产品原型同步：产品同学的原型只写在自己的顶级目录里，评审/设计/开发/测试
+// 产品原型同步：产品同学的原型只写在自己的顶级目录里，设计/开发/测试
 // 的本机没有这些文件，需求全量页就会显示「原型 0 屏」。产品侧把 prototype/
 // 下的文件自动上传成服务端附件（kind=prototype），其他角色的 host 再把最新
 // 版本镜像到自己的 prototype/ 目录；这样原型和设计稿一样全员可见。
@@ -582,11 +582,11 @@ export function prototypeSubmitFiles(requirement) {
   return [...latest.entries()].map(([name, artifactId]) => ({ name, artifactId }))
 }
 
-export async function submitRequirementNow(local, actorId, state, requirement, summary, platformIds, designNotNeeded, assignments) {
+export async function submitRequirementNow(local, actorId, state, requirement, summary) {
   try {
     await syncOwnPrototypes(actorId, state, local, localUser(local, actorId), baseDirFor(local, actorId))
   } catch {
-    // 原型同步失败不阻断提交：先把需求送上评审，下一次 /state 还会重试同步。
+    // 原型同步失败不阻断发布：先把需求发布出去，下一次 /state 还会重试同步。
   }
   let latest = requirement
   try {
@@ -596,11 +596,6 @@ export async function submitRequirementNow(local, actorId, state, requirement, s
   return serverAs(actorId, `/requirements/${encodeURIComponent(requirement.id)}/submit`, 'POST', {
     summary: typeof summary === 'string' && summary.trim() !== '' ? summary.trim() : undefined,
     prototype: prototypeSubmitFiles(latest),
-    // 范围只在用户明确要改时才传；不传就沿用需求当前值。
-    platformIds: Array.isArray(platformIds) && platformIds.length > 0 ? platformIds : undefined,
-    designNotNeeded: typeof designNotNeeded === 'boolean' ? designNotNeeded : undefined,
-    // 分工只在用户明确选了人时才传；不传就是都留待认领。
-    assignments: assignments && typeof assignments === 'object' ? assignments : undefined,
   })
 }
 

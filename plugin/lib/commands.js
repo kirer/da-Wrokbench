@@ -1,7 +1,7 @@
 import { httpError } from './util.js'
 import { serverAs } from './server.js'
 import { findMappedRecord } from './state.js'
-import { statusLabel, actionLabel, userName, requirementSummaryLine } from './format.js'
+import { statusLabel, actionLabel, requirementSummaryLine } from './format.js'
 import { actorIdFromExec, stateFor, requirementFolder, prepareDesignDelivery, submitRequirementNow, iterationFromState } from './ops.js'
 import { currentWorkbenchRole, onWorkbenchRoleChange, roleCanUse } from './skills.js'
 
@@ -33,7 +33,7 @@ export const COMMANDS = [
   {
     name: 'req-now',
     roles: ['product'],
-    description: '产品直达：submit 提交需求（固化当前原型版本）/ status 查看需求状态',
+    description: '产品直达：submit 发布需求（固化当前原型版本）/ status 查看需求状态',
     hint: 'submit|status [需求编号]',
     async run(local, { agent, rawInput }) {
       const parts = String(rawInput || '').trim().split(/\s+/).filter(Boolean)
@@ -44,7 +44,7 @@ export const COMMANDS = [
         const result = await submitRequirementNow(local, actorId, state, requirement)
         const versions = result.requirement.prototypeVersions ?? []
         const version = versions.length > 0 ? `，原型已固化为 v${versions[versions.length - 1].version}` : ''
-        return { kind: 'success', text: `已提交 ${result.requirement.code}「${result.requirement.title}」（v${result.requirement.versions.length}）${version}。` }
+        return { kind: 'success', text: `已发布 ${result.requirement.code}「${result.requirement.title}」（v${result.requirement.versions.length}）${version}。设计、开发、测试可以各自认领了。` }
       }
       if (action === 'status') {
         const { state, requirement } = await commandStateAndRequirement(local, actorId, agent, parts.shift() ?? '')
@@ -56,16 +56,22 @@ export const COMMANDS = [
   {
     name: 'design-now',
     roles: ['design'],
-    description: '设计直达：claim 认领 / deliver 交付 / status 查看状态',
-    hint: 'claim|deliver|status [需求编号]',
+    description: '设计直达：claim [人天] [结束日期] 认领 / deliver 交付 / status 查看状态',
+    hint: 'claim [人天] [YYYY-MM-DD] | deliver | status [需求编号]',
     async run(local, { agent, rawInput }) {
       const parts = String(rawInput || '').trim().split(/\s+/).filter(Boolean)
       const action = parts.shift() ?? ''
       const actorId = actorIdFromExec(local, { agent })
       if (action === 'claim') {
-        const { requirement } = await commandStateAndRequirement(local, actorId, agent, parts.shift() ?? '')
-        const result = await serverAs(actorId, `/requirements/${encodeURIComponent(requirement.id)}/design-claim`, 'POST', {})
-        return { kind: 'success', text: `已认领 ${result.requirement.code} 的设计。` }
+        // 编号是可选的第一项：数字和日期当作工期参数。
+        let explicit = ''
+        if (parts.length > 0 && !/^\d+(?:\.\d+)?$/.test(parts[0]) && !/^\d{4}-\d{2}-\d{2}$/.test(parts[0])) {
+          explicit = parts.shift()
+        }
+        const plan = commandPlanArgs(parts)
+        const { requirement } = await commandStateAndRequirement(local, actorId, agent, explicit)
+        const result = await serverAs(actorId, `/requirements/${encodeURIComponent(requirement.id)}/design-claim`, 'POST', plan)
+        return { kind: 'success', text: `已认领 ${result.requirement.code} 的设计${commandPlanText(result.requirement.designEstimateDays, result.requirement.designPlannedStartDate, result.requirement.designPlannedEndDate)}。` }
       }
       if (action === 'deliver') {
         const { state, requirement } = await commandStateAndRequirement(local, actorId, agent, parts.shift() ?? '')
@@ -85,7 +91,7 @@ export const COMMANDS = [
         const { state, requirement } = await commandStateAndRequirement(local, actorId, agent, parts.shift() ?? '')
         return { kind: 'success', text: commandStatusText(state, requirement) }
       }
-      return { kind: 'error', text: '用法：/design-now claim|deliver|status [需求编号]' }
+      return { kind: 'error', text: '用法：/design-now claim [人天] [结束日期] | deliver | status [需求编号]' }
     },
   },
   {
@@ -103,19 +109,29 @@ export const COMMANDS = [
       }
       const platformId = parts.shift() ?? ''
       if (!['claim', 'start', 'finish', 'reopen'].includes(action) || platformId === '') {
-        return { kind: 'error', text: '用法：/dev-now claim|start|finish|reopen 平台 [说明]' }
+        return { kind: 'error', text: '用法：/dev-now claim 平台 [人天] [结束日期] | start|finish|reopen 平台 [说明]' }
       }
       const ref = await commandRequirementRef(local, actorId, agent, '')
-      const body = action === 'finish' ? { platformId, note: parts.join(' ') } : { platformId }
+      const body = action === 'finish'
+        ? { platformId, note: parts.join(' ') }
+        : action === 'claim'
+          ? { platformId, ...commandPlanArgs(parts) }
+          : { platformId }
       const result = await serverAs(actorId, `/requirements/${encodeURIComponent(ref)}/dev-${action}`, 'POST', body)
-      return { kind: 'success', text: `已${actionLabel(action)}：${result.requirement.code} 的 ${platformId}，需求状态 ${statusLabel(result.requirement.status)}。` }
+      const task = (result.requirement.devTasks ?? []).find(item => item.platformId === platformId)
+      return {
+        kind: 'success',
+        text: `已${actionLabel(action)}：${result.requirement.code} 的 ${platformId}，需求状态 ${statusLabel(result.requirement.status)}`
+          + (action === 'claim' ? commandPlanText(task?.estimateDays, task?.plannedStartDate, task?.plannedEndDate) : '')
+          + '。',
+      }
     },
   },
   {
     name: 'test-now',
     roles: ['qa'],
-    description: '测试直达：claim|start|pass|fail [说明] / status 查看状态',
-    hint: 'claim|start|pass|fail [说明]',
+    description: '测试直达：claim [人天] [结束日期] 认领 / start|pass|fail [说明] / status 查看状态',
+    hint: 'claim [人天] [YYYY-MM-DD] | start|pass|fail [说明]',
     async run(local, { agent, rawInput }) {
       const parts = String(rawInput || '').trim().split(/\s+/).filter(Boolean)
       const action = parts.shift() ?? ''
@@ -125,20 +141,24 @@ export const COMMANDS = [
         return { kind: 'success', text: commandStatusText(state, requirement) }
       }
       if (!['claim', 'start', 'pass', 'fail'].includes(action)) {
-        return { kind: 'error', text: '用法：/test-now claim|start|pass|fail [说明]' }
+        return { kind: 'error', text: '用法：/test-now claim [人天] [结束日期] | start|pass|fail [说明]' }
       }
       const ref = await commandRequirementRef(local, actorId, agent, '')
-      const result = await serverAs(actorId, `/requirements/${encodeURIComponent(ref)}/test-${action}`, 'POST', {
-        note: parts.join(' '),
-      })
-      return { kind: 'success', text: `已${action === 'claim' ? '认领测试' : action === 'start' ? '开始测试' : actionLabel(action)}，${result.requirement.code} 当前状态 ${statusLabel(result.requirement.status)}。` }
+      const result = await serverAs(actorId, `/requirements/${encodeURIComponent(ref)}/test-${action}`, 'POST',
+        action === 'claim' ? commandPlanArgs(parts) : { note: parts.join(' ') })
+      return {
+        kind: 'success',
+        text: `已${action === 'claim' ? '认领测试' : action === 'start' ? '开始测试' : actionLabel(action)}，${result.requirement.code} 当前状态 ${statusLabel(result.requirement.status)}`
+          + (action === 'claim' ? commandPlanText(result.requirement.testEstimateDays, result.requirement.testPlannedStartDate, result.requirement.testPlannedEndDate) : '')
+          + '。',
+      }
     },
   },
   {
     name: 'lead-now',
     roles: ['lead'],
-    description: '负责人直达：review / schedule / scope / release / assign-dev / iteration / status',
-    hint: 'review|schedule|scope|release|assign-dev|iteration|status ...',
+    description: '负责人直达：plan 改认领工期 / scope 调整范围 / release 冻结发布 / iteration 迭代概览 / status 查看状态',
+    hint: 'plan design|dev|test [平台] 人天|结束日期|clear | scope|release|iteration|status ...',
     async run(local, { agent, rawInput }) {
       const parts = String(rawInput || '').trim().split(/\s+/).filter(Boolean)
       const action = parts.shift() ?? ''
@@ -150,47 +170,40 @@ export const COMMANDS = [
         if (!iteration) return { kind: 'error', text: `找不到迭代「${iterRef}」` }
         const requirements = state.requirements.filter(item => item.iterationId === iteration.id)
         const inScope = requirements.filter(item => item.inScope).length
-        const pending = requirements.filter(item => item.status === 'pending_review').length
+        const unclaimed = requirements.filter(item => item.status === 'published'
+          && !item.designerId && (item.devTasks ?? []).length === 0 && !item.testerId).length
         return {
           kind: 'success',
-          text: `迭代 ${iteration.code}「${iteration.name}」：需求 ${requirements.length} 个，本期 ${inScope} 个，待评审 ${pending} 个。\n`
+          text: `迭代 ${iteration.code}「${iteration.name}」：需求 ${requirements.length} 个，本期 ${inScope} 个，无人认领 ${unclaimed} 个。\n`
             + [...requirements].sort((a, b) => a.code.localeCompare(b.code))
               .map(item => `- ${requirementSummaryLine(state, item)}`)
               .join('\n'),
         }
       }
-      if (action === 'review') {
-        let explicit = ''
-        if (parts.length > 0 && !['approve', 'reject', '通过', '退回'].includes(parts[0])) explicit = parts.shift()
-        const ref = await commandRequirementRef(local, actorId, agent, explicit)
-        const decisionText = parts.shift() ?? ''
-        const decision = ['approve', '通过'].includes(decisionText)
-          ? 'approve'
-          : ['reject', '退回'].includes(decisionText)
-            ? 'reject'
-            : ''
-        if (decision === '') return { kind: 'error', text: '用法：/lead-now review [需求编号] approve|reject [评审意见]' }
-        const result = await serverAs(actorId, `/requirements/${encodeURIComponent(ref)}/review`, 'POST', {
-          decision,
-          comment: parts.join(' '),
-        })
-        return { kind: 'success', text: `已${result.review.decision === 'approved' ? '通过' : '退回'} ${result.requirement.code}，当前状态：${statusLabel(result.requirement.status)}。` }
-      }
-      if (action === 'schedule') {
-        let explicit = ''
-        if (parts.length > 0 && !/^\d{4}-\d{2}-\d{2}$/.test(parts[0])) explicit = parts.shift()
-        const ref = await commandRequirementRef(local, actorId, agent, explicit)
-        const startDate = parts.shift() ?? ''
-        const endDate = parts.shift() ?? ''
-        const estimates = []
-        while (parts.length > 0) {
-          const match = /^([A-Za-z0-9-]+)=(\d+(?:\.\d+)?)$/.exec(parts[0])
-          if (!match) break
-          estimates.push({ platformId: match[1], days: Number(match[2]) })
-          parts.shift()
+      if (action === 'plan') {
+        const kindText = parts.shift() ?? ''
+        const kind = ['design', 'dev', 'test'].includes(kindText) ? kindText : ''
+        if (kind === '') return { kind: 'error', text: '用法：/lead-now plan design|dev|test [平台] 人天|结束日期|clear' }
+        const platformId = kind === 'dev' ? (parts.shift() ?? '') : ''
+        if (kind === 'dev' && platformId === '') {
+          return { kind: 'error', text: '用法：/lead-now plan dev 平台 人天|结束日期|clear' }
         }
-        const result = await serverAs(actorId, `/requirements/${encodeURIComponent(ref)}/schedule`, 'POST', { startDate, endDate, estimates })
-        return { kind: 'success', text: `已排期 ${result.requirement.code}：${result.requirement.plannedStartDate ?? '待定'} ~ ${result.requirement.plannedEndDate ?? '待定'}${estimates.length > 0 ? `，估时 ${estimates.map(item => `${item.platformId} ${item.days} 人天`).join('、')}` : ''}。` }
+        const clearEstimate = parts[0] === 'clear'
+        const plan = clearEstimate ? { clearEstimate: true } : commandPlanArgs(parts)
+        if (!clearEstimate && plan.estimateDays == null && plan.endDate == null) {
+          return { kind: 'error', text: '请给出人天、结束日期或 clear' }
+        }
+        const ref = await commandRequirementRef(local, actorId, agent, '')
+        const result = await serverAs(actorId, `/requirements/${encodeURIComponent(ref)}/work-plan`, 'POST', {
+          kind, platformId: platformId === '' ? undefined : platformId, ...plan,
+        })
+        const saved = result.requirement
+        const days = kind === 'design'
+          ? saved.designEstimateDays
+          : kind === 'test'
+            ? saved.testEstimateDays
+            : (saved.devTasks ?? []).find(task => task.platformId === platformId)?.estimateDays
+        return { kind: 'success', text: `已更新 ${saved.code} 的${kind === 'design' ? '设计' : kind === 'test' ? '测试' : ` ${platformId} 开发`}工期：${days != null ? `${days} 人天` : '待定'}。` }
       }
       if (action === 'scope') {
         let explicit = ''
@@ -220,25 +233,29 @@ export const COMMANDS = [
         })
         return { kind: 'success', text: `已执行 ${sub}，${result.requirement.code} 当前状态 ${statusLabel(result.requirement.status)}。` }
       }
-      if (action === 'assign-dev') {
-        const platformId = parts.shift() ?? ''
-        const assigneeId = parts.shift() ?? ''
-        if (platformId === '' || assigneeId === '') {
-          return { kind: 'error', text: '用法：/lead-now assign-dev 平台 开发用户' }
-        }
-        const ref = await commandRequirementRef(local, actorId, agent, '')
-        const result = await serverAs(actorId, `/requirements/${encodeURIComponent(ref)}/dev-assign`, 'POST', { platformId, assigneeId })
-        const assignee = userName(await stateFor(actorId), assigneeId) ?? assigneeId
-        return { kind: 'success', text: `已把 ${result.requirement.code} 的 ${platformId} 指派给 ${assignee}。` }
-      }
       if (action === 'status') {
         const { state, requirement } = await commandStateAndRequirement(local, actorId, agent, parts.shift() ?? '')
         return { kind: 'success', text: commandStatusText(state, requirement) }
       }
-      return { kind: 'error', text: '用法：/lead-now review|schedule|scope|release|assign-dev|iteration|status ...' }
+      return { kind: 'error', text: '用法：/lead-now plan|scope|release|iteration|status ...' }
     },
   },
 ]
+
+// 认领/改工期命令的尾巴：人天优先，其次是 YYYY-MM-DD 结束日期。
+function commandPlanArgs(parts) {
+  const plan = {}
+  for (const token of parts) {
+    if (/^\d+(?:\.\d+)?$/.test(token)) plan.estimateDays = Number(token)
+    else if (/^\d{4}-\d{2}-\d{2}$/.test(token)) plan.endDate = token
+    else if (token === 'clear') plan.clearEstimate = true
+  }
+  return plan
+}
+
+function commandPlanText(days, start, end) {
+  return days != null ? `，预计 ${days} 人天（${start ?? '待定'} → ${end ?? '待定'}）` : '，工期待定'
+}
 
 export async function commandStateAndRequirement(local, actorId, agent, explicit) {
   const ref = await commandRequirementRef(local, actorId, agent, explicit)

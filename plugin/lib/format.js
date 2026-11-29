@@ -76,7 +76,7 @@ export function formatExperience(data, requirement) {
 
 export function sessionTypeLabel(type) {
   if (type === 'design') return '设计'
-  if (type === 'review') return '评审'
+  if (type === 'review') return '需求'
   if (type === 'dev') return '开发'
   if (type === 'test') return '测试'
   return '需求'
@@ -92,13 +92,14 @@ export function statusLabel(status) {
     approved: '已通过',
     scheduled: '已排期',
     backlog: '已暂缓',
+    published: '已发布',
     in_progress: '开发中',
     dev_done: '待测试',
     testing: '测试中',
     test_failed: '测试不通过',
     test_passed: '测试通过',
     frozen: '已冻结',
-    released: '已发布',
+    released: '已上线',
     done: '已完成',
     cancelled: '已取消',
   })[status] ?? status

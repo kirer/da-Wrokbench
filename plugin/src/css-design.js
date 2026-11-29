@@ -384,7 +384,7 @@
 .dsh-wb-design .btn-primary {
   background: var(--primary-strong);
   border-color: var(--primary-strong);
-  color: #fff;
+  color: var(--dsw-alias-bg-base, #fff);
   font-weight: var(--fw-semi);
 }
 .dsh-wb-design .btn-primary:hover { background: var(--primary-strong-h); border-color: var(--primary-strong-h); }
@@ -616,6 +616,20 @@
 .dsh-wb-design .tl-bar.green { background: var(--green-bg); border-color: var(--green-line); color: var(--green); }
 .dsh-wb-design .tl-bar.amber { background: var(--amber-bg); border-color: var(--amber-line); color: var(--amber); }
 .dsh-wb-design .tl-bar.idle { background: var(--surface-3); border-color: var(--line-2); color: var(--text-3); }
+/* 认领驱动的时间线：行底是整段排期带，条是每个人的计划窗口。 */
+.dsh-wb-design .tl-band { position: absolute; top: 3px; height: 16px; border-radius: var(--r-xs); background: var(--primary-bg); opacity: .5; }
+.dsh-wb-design .tl-bar.is-design { background: var(--surface-3); border-color: var(--line-3); color: var(--text-2); }
+.dsh-wb-design .tl-bar.is-dev { background: var(--primary-bg-2); border-color: var(--primary-line); color: var(--primary-ink); }
+.dsh-wb-design .tl-bar.is-done { background: var(--green-bg); border-color: var(--green-line); color: var(--green); }
+.dsh-wb-design .tl-bar.is-test { background: var(--amber-bg); border-color: var(--amber-line); color: var(--amber); }
+.dsh-wb-design .tl-bar.is-tbd { top: 7px; height: 8px; border: 1px dashed var(--line-3); background: transparent; opacity: .7; }
+.dsh-wb-design .tl-empty {
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  padding: 26px 16px; color: var(--text-3); text-align: center;
+  border: 1px dashed var(--line-2); border-radius: var(--r-md); margin: 6px 0 12px;
+}
+.dsh-wb-design .tl-empty b { font-size: var(--fs-13); color: var(--text-2); font-weight: var(--fw-med); }
+.dsh-wb-design .tl-empty span { font-size: var(--fs-12); max-width: 46ch; line-height: var(--lh-body); }
 .dsh-wb-design .tl-date { font-size: var(--fs-11); font-family: var(--font-mono); color: var(--text-3); text-align: right; }
 .dsh-wb-design .steps { display: flex; align-items: center; gap: 0; }
 .dsh-wb-design .step { display: flex; align-items: center; gap: 7px; font-size: var(--fs-12); color: var(--text-3); }
@@ -702,7 +716,7 @@
 .dsh-wb-design .composer-bar .spacer { flex: 1; }
 .dsh-wb-design .composer-chip { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border-radius: var(--r-xs); background: var(--surface-2); border: 1px solid var(--line); font-size: var(--fs-11); color: var(--text-2); }
 .dsh-wb-design .composer-chip svg { width: 12px; height: 12px; }
-.dsh-wb-design .send-btn { width: 28px; height: 28px; border-radius: var(--r-sm); background: var(--primary-strong); border: 0; color: #fff; display: flex; align-items: center; justify-content: center; cursor: pointer; }
+.dsh-wb-design .send-btn { width: 28px; height: 28px; border-radius: var(--r-sm); background: var(--primary-strong); border: 0; color: var(--dsw-alias-bg-base, #fff); display: flex; align-items: center; justify-content: center; cursor: pointer; }
 .dsh-wb-design .send-btn svg { width: 15px; height: 15px; }
 .dsh-wb-design .rpanel {
   background: var(--panel);
@@ -876,6 +890,32 @@
 .dsh-wb-design .pcard .pact.is-danger { color: var(--text-3); }
 .dsh-wb-design .pcard .pact.is-danger:hover { background: var(--red-bg); color: var(--red); }
 .dsh-wb-design .pcard .pact:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+/* 认领面板：发布后各端在这里自己接活，不预先分配端和人。 */
+.dsh-wb-design .claim-entry { margin-top: 14px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); overflow: hidden; }
+.dsh-wb-design .ce-head { display: flex; align-items: center; gap: 8px; padding: 11px 14px; border-bottom: 1px solid var(--line); font-size: var(--fs-12); color: var(--text-2); }
+.dsh-wb-design .ce-head b { font-size: var(--fs-13); color: var(--text); font-weight: var(--fw-med); }
+.dsh-wb-design .ce-head .tiny { margin-left: auto; }
+.dsh-wb-design .ce-body { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 14px; }
+.dsh-wb-design .ce-item {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 32px; padding: 0 12px;
+  border: 1px solid var(--primary-line); border-radius: var(--r-pill);
+  background: var(--primary-bg); color: var(--primary);
+  font-size: var(--fs-12); cursor: pointer;
+  transition: background .12s var(--ease), color .12s var(--ease), border-color .12s var(--ease);
+}
+.dsh-wb-design .ce-item b { font-weight: 600; }
+.dsh-wb-design .ce-item .tiny { color: inherit; opacity: .7; }
+.dsh-wb-design .ce-item:hover { background: var(--primary); border-color: var(--primary); color: var(--dsw-alias-bg-base, #fff); }
+.dsh-wb-design .ce-item:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+/* 认领 / 改工期弹层：人天和结束日期两栏联动。 */
+.dsh-wb-design .work-plan { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+.dsh-wb-design .work-plan .dsh-wb-field { display: flex; flex-direction: column; gap: 5px; font-size: 11px; color: var(--text-3); }
+.dsh-wb-design .work-plan .dsh-wb-input { width: 100%; box-sizing: border-box; height: 32px; padding: 0 9px; border: 1px solid var(--line-2); border-radius: var(--r-xs); background: var(--surface); color: var(--text); font: inherit; font-size: var(--fs-12); }
+.dsh-wb-design .work-plan .dsh-wb-input:focus { outline: none; border-color: var(--primary); }
+@media (max-width: 560px) {
+  .dsh-wb-design .work-plan { grid-template-columns: 1fr; }
+}
 .dsh-wb-design .pcard .pstat { display: flex; align-items: baseline; gap: 8px; font-size: 12px; color: var(--text-2); }
 .dsh-wb-design .pcard .pstat b { font-size: 15px; font-weight: 600; color: var(--text); }
 /* 工作面入口：卡片右上角的小图标，悬停才显眼。 */
@@ -887,7 +927,7 @@
 .dsh-wb-design .pcard .kv2 dd { margin: 0; color: var(--text-2); display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 /* 待认领的位置：右上角的状态徽标换成可点的「认领」，确认后卡片写成本人。 */
 .dsh-wb-design .pcard .pclaim { flex: none; height: 22px; padding: 0 10px; border: 1px solid var(--primary-line); border-radius: 999px; background: var(--primary-bg); color: var(--primary); font-size: 12px; font-weight: 600; line-height: 1; cursor: pointer; transition: background .12s var(--ease), color .12s var(--ease), border-color .12s var(--ease); }
-.dsh-wb-design .pcard .pclaim:hover { background: var(--primary); border-color: var(--primary); color: #fff; }
+.dsh-wb-design .pcard .pclaim:hover { background: var(--primary); border-color: var(--primary); color: var(--dsw-alias-bg-base, #fff); }
 .dsh-wb-design .pcard .pclaim:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .dsh-wb-design .pclaim-error { margin-top: 8px; color: var(--red); }
 /* 小卡片头只留图标、标题和徽标；长说明和右侧提示收起来，别把标题挤成两行。 */
@@ -1034,7 +1074,7 @@
 .dsh-wb-design .ob-steps .s { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-3); }
 .dsh-wb-design .ob-steps .s .dot { width: 20px; height: 20px; border-radius: 50%; border: 1px solid var(--line-3); display: flex; align-items: center; justify-content: center; font-family: var(--font-mono); font-size: 12px; }
 .dsh-wb-design .ob-steps .s.active { color: var(--text); }
-.dsh-wb-design .ob-steps .s.active .dot { background: var(--primary-strong); border-color: var(--primary-strong); color: #fff; }
+.dsh-wb-design .ob-steps .s.active .dot { background: var(--primary-strong); border-color: var(--primary-strong); color: var(--dsw-alias-bg-base, #fff); }
 .dsh-wb-design .ob-steps .s.done .dot { background: #0f6b46; border-color: #0f6b46; color: #fff; }
 .dsh-wb-design .ob-steps .line { width: 24px; height: 1px; background: var(--line-2); }
 .dsh-wb-design .ob-panel { border: 1px solid var(--line-2); border-radius: var(--r-lg); background: var(--surface); padding: 22px 24px; }
@@ -1335,7 +1375,7 @@
 .dsh-wb-design .section-hd .t{font-size:14px;font-weight:var(--fw-semi);color:var(--text)}
 .dsh-wb-design .section-hd .n{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:999px;background:var(--surface-2);border:1px solid var(--line);font-size:11px;color:var(--text-3);font-family:var(--font-mono)}
 .dsh-wb-design .section-hd .r{margin-left:auto;display:flex;align-items:center;gap:8px}
-.dsh-wb-design .btn.btn-primary{background:var(--primary-strong);border-color:var(--primary-strong);color:#fff}
+.dsh-wb-design .btn.btn-primary{background:var(--primary-strong);border-color:var(--primary-strong);color:var(--dsw-alias-bg-base,#fff)}
 .dsh-wb-design .btn.btn-primary:hover{background:var(--primary-strong-h);border-color:var(--primary-strong-h)}
 .dsh-wb-design .btn.btn-ghost{background:transparent;border-color:var(--line-2);color:var(--text-2)}
 .dsh-wb-design .btn.btn-text{border-color:transparent;background:transparent;color:var(--text-2)}

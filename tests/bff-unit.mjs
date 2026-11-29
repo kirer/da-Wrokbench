@@ -22,7 +22,8 @@ test('actionLabel：新增终态动作有中文文案', () => {
 })
 
 test('statusLabel：覆盖全部状态，包括取消与完成', () => {
-  assert.equal(statusLabel('released'), '已发布')
+  assert.equal(statusLabel('published'), '已发布')
+  assert.equal(statusLabel('released'), '已上线')
   assert.equal(statusLabel('done'), '已完成')
   assert.equal(statusLabel('cancelled'), '已取消')
   assert.equal(statusLabel('in_progress'), '开发中')

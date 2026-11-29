@@ -10,6 +10,7 @@ export const REQUIREMENT_STATUSES = [
   'approved',
   'scheduled',
   'backlog',
+  'published',
   'in_progress',
   'dev_done',
   'testing',

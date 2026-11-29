@@ -785,7 +785,7 @@ async fn get_state(
         .collect::<Vec<_>>();
     requirements.sort_by(|a, b| a.code.cmp(&b.code));
     let payload = json!({
-        "version": 5,
+        "version": 6,
         "currentUser": actor.private_json(),
         "users": snapshot.users.iter().map(|user| user.public_json()).collect::<Vec<_>>(),
         "project": project,
@@ -1083,15 +1083,6 @@ struct SubmitBody {
     /// 当前每个屏的附件 ID 传上来。
     #[serde(default)]
     prototype: Vec<crate::models::PrototypeVersionFile>,
-    /// 提交时确认的涉及端；省略表示不改。
-    #[serde(default)]
-    platform_ids: Option<Vec<String>>,
-    /// 这条需求不需要设计交付时传 true；传 false 撤销「无需设计」。
-    #[serde(default)]
-    design_not_needed: Option<bool>,
-    /// 提交时定下的分工（设计 / 各端开发 / 测试），都可省略。
-    #[serde(default)]
-    assignments: Option<domain::SubmitAssignments>,
 }
 
 async fn submit_requirement(
@@ -1101,63 +1092,7 @@ async fn submit_requirement(
     Json(input): Json<SubmitBody>,
 ) -> Result<Json<Value>, ApiError> {
     let requirement = mutate(&state, |snapshot| {
-        domain::submit_requirement(
-            snapshot,
-            &actor,
-            &id,
-            input.summary.as_deref(),
-            input.prototype,
-            input.platform_ids,
-            input.design_not_needed,
-            input.assignments.unwrap_or_default(),
-        )
-    })
-    .await?;
-    Ok(Json(json!({ "requirement": requirement })))
-}
-
-async fn review_requirement(
-    State(state): State<AppState>,
-    AuthUser(actor): AuthUser,
-    Path(id): Path<String>,
-    Json(input): Json<domain::ReviewInput>,
-) -> Result<Json<Value>, ApiError> {
-    let (requirement, review) = mutate(&state, |snapshot| {
-        domain::review_requirement(snapshot, &actor, &id, input)
-    })
-    .await?;
-    Ok(Json(
-        json!({ "requirement": requirement, "review": review }),
-    ))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReviewersBody {
-    user_ids: Vec<String>,
-}
-
-async fn set_reviewers(
-    State(state): State<AppState>,
-    AuthUser(actor): AuthUser,
-    Path(id): Path<String>,
-    Json(input): Json<ReviewersBody>,
-) -> Result<Json<Value>, ApiError> {
-    let requirement = mutate(&state, |snapshot| {
-        domain::set_reviewers(snapshot, &actor, &id, input.user_ids)
-    })
-    .await?;
-    Ok(Json(json!({ "requirement": requirement })))
-}
-
-async fn schedule_requirement(
-    State(state): State<AppState>,
-    AuthUser(actor): AuthUser,
-    Path(id): Path<String>,
-    Json(input): Json<domain::ScheduleInput>,
-) -> Result<Json<Value>, ApiError> {
-    let requirement = mutate(&state, |snapshot| {
-        domain::schedule_requirement(snapshot, &actor, &id, input)
+        domain::submit_requirement(snapshot, &actor, &id, input.summary.as_deref(), input.prototype)
     })
     .await?;
     Ok(Json(json!({ "requirement": requirement })))
@@ -1180,9 +1115,24 @@ async fn design_claim(
     State(state): State<AppState>,
     AuthUser(actor): AuthUser,
     Path(id): Path<String>,
+    plan: Option<Json<domain::WorkPlanInput>>,
+) -> Result<Json<Value>, ApiError> {
+    let plan = plan.map(|Json(value)| value).unwrap_or_default();
+    let requirement = mutate(&state, |snapshot| {
+        domain::claim_design(snapshot, &actor, &id, &plan)
+    })
+    .await?;
+    Ok(Json(json!({ "requirement": requirement })))
+}
+
+async fn update_work_plan(
+    State(state): State<AppState>,
+    AuthUser(actor): AuthUser,
+    Path(id): Path<String>,
+    Json(input): Json<domain::WorkPlanInput>,
 ) -> Result<Json<Value>, ApiError> {
     let requirement = mutate(&state, |snapshot| {
-        domain::claim_design(snapshot, &actor, &id)
+        domain::update_work_plan(snapshot, &actor, &id, input)
     })
     .await?;
     Ok(Json(json!({ "requirement": requirement })))
@@ -1275,23 +1225,18 @@ async fn delete_artifact(
     Ok(Json(json!({ "deleted": deleted })))
 }
 
-async fn dev_assign(
-    State(state): State<AppState>,
-    AuthUser(actor): AuthUser,
-    Path(id): Path<String>,
-    Json(input): Json<domain::DevAssignInput>,
-) -> Result<Json<Value>, ApiError> {
-    let requirement = mutate(&state, |snapshot| {
-        domain::dev_assign(snapshot, &actor, &id, input)
-    })
-    .await?;
-    Ok(Json(json!({ "requirement": requirement })))
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PlatformActionBody {
     platform_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DevClaimBody {
+    platform_id: String,
+    #[serde(flatten)]
+    plan: domain::WorkPlanInput,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1306,10 +1251,10 @@ async fn dev_claim(
     State(state): State<AppState>,
     AuthUser(actor): AuthUser,
     Path(id): Path<String>,
-    Json(input): Json<PlatformActionBody>,
+    Json(input): Json<DevClaimBody>,
 ) -> Result<Json<Value>, ApiError> {
     let requirement = mutate(&state, |snapshot| {
-        domain::dev_claim(snapshot, &actor, &id, &input.platform_id)
+        domain::dev_claim(snapshot, &actor, &id, &input.platform_id, &input.plan)
     })
     .await?;
     Ok(Json(json!({ "requirement": requirement })))
@@ -1721,8 +1666,13 @@ async fn test_claim(
     State(state): State<AppState>,
     AuthUser(actor): AuthUser,
     Path(id): Path<String>,
+    plan: Option<Json<domain::WorkPlanInput>>,
 ) -> Result<Json<Value>, ApiError> {
-    let requirement = mutate(&state, |snapshot| domain::claim_test(snapshot, &actor, &id)).await?;
+    let plan = plan.map(|Json(value)| value).unwrap_or_default();
+    let requirement = mutate(&state, |snapshot| {
+        domain::claim_test(snapshot, &actor, &id, &plan)
+    })
+    .await?;
     Ok(Json(json!({ "requirement": requirement })))
 }
 
@@ -2367,10 +2317,8 @@ pub fn router(state: AppState) -> Router {
             post(restore_session),
         )
         .route("/requirements/{id}/submit", post(submit_requirement))
-        .route("/requirements/{id}/review", post(review_requirement))
-        .route("/requirements/{id}/reviewers", post(set_reviewers))
-        .route("/requirements/{id}/schedule", post(schedule_requirement))
         .route("/requirements/{id}/scope", post(set_scope))
+        .route("/requirements/{id}/work-plan", post(update_work_plan))
         .route("/requirements/{id}/design-claim", post(design_claim))
         .route("/requirements/{id}/design-reset", post(design_reset))
         .route("/requirements/{id}/design-deliver", post(design_deliver))
@@ -2380,7 +2328,6 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/requirements/{id}/artifacts", post(add_artifact))
         .route("/artifacts/{id}", get(get_artifact).delete(delete_artifact))
-        .route("/requirements/{id}/dev-assign", post(dev_assign))
         .route("/requirements/{id}/dev-claim", post(dev_claim))
         .route("/requirements/{id}/dev-start", post(dev_start))
         .route("/requirements/{id}/dev-finish", post(dev_finish))

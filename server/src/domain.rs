@@ -1,5 +1,6 @@
 use crate::db::Snapshot;
 use crate::models::*;
+use crate::schedule;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -92,13 +93,14 @@ pub fn status_label(status: &str) -> &'static str {
         STATUS_APPROVED => "已通过",
         STATUS_SCHEDULED => "已排期",
         STATUS_BACKLOG => "已暂缓",
+        STATUS_PUBLISHED => "已发布",
         STATUS_IN_PROGRESS => "开发中",
         STATUS_DEV_DONE => "待测试",
         STATUS_TESTING => "测试中",
         STATUS_TEST_FAILED => "测试不通过",
         STATUS_TEST_PASSED => "测试通过",
         STATUS_FROZEN => "已冻结",
-        STATUS_RELEASED => "已发布",
+        STATUS_RELEASED => "已上线",
         STATUS_DONE => "已完成",
         STATUS_CANCELLED => "已取消",
         _ => "未知状态",
@@ -356,7 +358,7 @@ fn check_not_creating(requirement: &Requirement, action: &str) -> Result<(), Api
             "需求文件夹/会话创建失败，先重试创建再{action}"
         )));
     }
-    // 冻结/发布是终态：文档、附件、设计交付和评审都不能再把需求改回进行中。
+    // 冻结/发布是终态：文档、附件、设计交付和认领都不能再把需求改回进行中。
     if matches!(
         requirement.status.as_str(),
         STATUS_FROZEN | STATUS_RELEASED | STATUS_DONE | STATUS_CANCELLED
@@ -495,7 +497,7 @@ pub fn select_project(snap: &mut Snapshot, actor: &User, id: &str) -> Result<Pro
 // Iterations
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IterationInput {
     pub code: Option<String>,
@@ -504,7 +506,6 @@ pub struct IterationInput {
     pub status: Option<String>,
     pub start_date: Option<String>,
     pub end_date: Option<String>,
-    pub reviewer_ids: Option<Vec<String>>,
     #[serde(default)]
     pub project_id: Option<String>,
 }
@@ -541,25 +542,6 @@ pub fn create_iteration(
     let end_date = validate_date(input.end_date.as_deref(), "结束日期")?;
     if !start_date.is_empty() && !end_date.is_empty() && start_date > end_date {
         return Err(ApiError::bad("开始日期不能晚于结束日期"));
-    }
-    let mut reviewer_ids = Vec::new();
-    for id in input.reviewer_ids.unwrap_or_else(|| vec![actor.id.clone()]) {
-        if reviewer_ids.contains(&id) {
-            continue;
-        }
-        let user = snap
-            .active_user(&id)
-            .ok_or_else(|| ApiError::bad(format!("会签人「{id}」不存在或已停用")))?;
-        if !user.can_plan() {
-            return Err(ApiError::bad(format!(
-                "{} 不是负责人/管理员，不能作为会签人",
-                user.name
-            )));
-        }
-        reviewer_ids.push(id);
-    }
-    if reviewer_ids.is_empty() {
-        reviewer_ids.push(actor.id.clone());
     }
     // 迭代挂在项目下：默认落在当前项目，也允许显式指定（用于把迭代建到别的项目里）。
     let project = match input.project_id.as_deref() {
@@ -606,7 +588,6 @@ pub fn create_iteration(
         start_date,
         end_date,
         owner_id: Some(actor.id.clone()),
-        reviewer_ids,
         archived: false,
         closed_at: None,
         created_at: crate::now_iso(),
@@ -671,20 +652,6 @@ pub fn update_iteration(
     if input.end_date.is_some() {
         snap.iterations[index].end_date = validate_date(input.end_date.as_deref(), "结束日期")?;
     }
-    if let Some(reviewer_ids) = input.reviewer_ids {
-        for reviewer in &reviewer_ids {
-            let user = snap
-                .active_user(reviewer)
-                .ok_or_else(|| ApiError::bad(format!("会签人「{reviewer}」不存在或已停用")))?;
-            if !user.can_plan() {
-                return Err(ApiError::bad(format!(
-                    "{} 不是负责人/管理员，不能作为会签人",
-                    user.name
-                )));
-            }
-        }
-        snap.iterations[index].reviewer_ids = reviewer_ids;
-    }
     let iteration = snap.iterations[index].clone();
     if !iteration.start_date.is_empty()
         && !iteration.end_date.is_empty()
@@ -692,6 +659,8 @@ pub fn update_iteration(
     {
         return Err(ApiError::bad("开始日期不能晚于结束日期"));
     }
+    // 迭代日期变了，所有人的计划窗口都要重算。
+    recompute_iteration_schedule(snap, &iteration.id);
     snap.push_event(
         Some(&actor.id),
         "iteration.updated",
@@ -745,8 +714,7 @@ pub fn archive_iteration(
                     requirement.status.as_str(),
                     STATUS_CREATING
                         | STATUS_CREATE_FAILED
-                        | STATUS_PENDING_REVIEW
-                        | STATUS_SCHEDULED
+                        | STATUS_PUBLISHED
                         | STATUS_IN_PROGRESS
                         | STATUS_DEV_DONE
                         | STATUS_TESTING
@@ -756,7 +724,7 @@ pub fn archive_iteration(
         });
         if busy {
             return Err(ApiError::conflict(
-                "迭代里还有待评审/已排期/开发中/测试中或创建中的需求，先移出或处理完再归档",
+                "迭代里还有已发布/开发中/测试中或创建中的需求，先移出或处理完再归档",
             ));
         }
     }
@@ -801,12 +769,7 @@ pub fn move_requirement(
     if started
         || !matches!(
             snap.requirements[index].status.as_str(),
-            STATUS_BACKLOG
-                | STATUS_DRAFT
-                | STATUS_PENDING_REVIEW
-                | STATUS_CHANGES_REQUESTED
-                | STATUS_APPROVED
-                | STATUS_SCHEDULED
+            STATUS_BACKLOG | STATUS_DRAFT | STATUS_PUBLISHED
         )
     {
         return Err(ApiError::conflict("开发开始后的需求不能跨迭代移动"));
@@ -830,22 +793,15 @@ pub fn move_requirement(
     let owner = snap.requirements[index].owner_id.clone();
     let title = snap.requirements[index].title.clone();
     let requirement_id = snap.requirements[index].id.clone();
-    // 评审中途换迭代不能把已经投过票的会签人换掉，否则本轮票数作废。
-    let current_reviewers = snap.requirements[index].reviewer_ids.clone();
-    let target_reviewers = if !current_reviewers.is_empty() {
-        current_reviewers
-    } else if target.reviewer_ids.is_empty() {
-        planner_ids(snap)
-    } else {
-        target.reviewer_ids.clone()
-    };
     {
         let requirement = &mut snap.requirements[index];
         requirement.iteration_id = target.id.clone();
         requirement.code = new_code.clone();
-        requirement.reviewer_ids = target_reviewers;
         requirement.updated_at = crate::now_iso();
     }
+    // 需求换了迭代，原迭代和新迭代的时间线都要重算。
+    recompute_iteration_schedule(snap, &old_iteration);
+    recompute_iteration_schedule(snap, &target.id);
     snap.notify(
         &owner,
         "requirement.moved",
@@ -871,7 +827,7 @@ pub fn move_requirement(
 // ---------------------------------------------------------------------------
 
 /// 未提交 v1 的需求是产品自己的草稿：创建中、创建失败、草稿都还没发布，
-/// 只有创建人能看到；提交进入评审后，其他角色才在列表和需求页里看到它。
+/// 只有创建人能看到；发布后，其他角色才在列表和需求页里看到它。
 pub fn requirement_visible_to(requirement: &Requirement, actor: &User) -> bool {
     requirement.owner_id == actor.id
         || !matches!(
@@ -915,22 +871,28 @@ pub fn create_requirement(
         iteration_id: iteration.id.clone(),
         status: STATUS_CREATING.to_string(),
         design_status: DESIGN_UNCLAIMED.to_string(),
-        platform_ids: default_platform_ids(snap, actor),
+        // 发布前不预设涉及端：谁认领哪个端，哪个端才进入需求范围。
+        platform_ids: Vec::new(),
         owner_id: actor.id.clone(),
         designer_id: None,
         tester_id: None,
         in_scope: false,
         versions: Vec::new(),
         design_versions: Vec::new(),
-        reviews: Vec::new(),
-        reviewer_ids: iteration.reviewer_ids.clone(),
         scope_changes: Vec::new(),
         sessions: Vec::new(),
         primary_session_id: None,
         planned_start_date: None,
         planned_end_date: None,
-        scheduled_at: None,
-        scheduled_by: None,
+        published_at: None,
+        design_claimed_at: None,
+        design_estimate_days: None,
+        design_planned_start_date: None,
+        design_planned_end_date: None,
+        test_claimed_at: None,
+        test_estimate_days: None,
+        test_planned_start_date: None,
+        test_planned_end_date: None,
         design_delivered_at: None,
         design_updated_at: None,
         dev_tasks: Vec::new(),
@@ -964,27 +926,22 @@ pub fn delete_requirement(
         return Err(ApiError::forbidden("只有需求的创建人可以删除这条需求"));
     }
     let requirement = snap.requirements[index].clone();
-    // 评审通过后其他角色已经在上面投入了设计、开发和测试，删除会抹掉他们的工作；
+    // 发布后其他角色已经在上面投入了设计、开发和测试，删除会抹掉他们的工作；
     // 这种需求只能移出本期范围（backlog），历史要留着。
     let has_downstream_work = requirement.designer_id.is_some()
         || requirement.tester_id.is_some()
         || !requirement.design_versions.is_empty()
-        || !requirement.reviews.is_empty()
         || requirement
             .dev_tasks
             .iter()
             .any(|task| task.assignee_id.is_some());
     if !matches!(
         requirement.status.as_str(),
-        STATUS_CREATING
-            | STATUS_CREATE_FAILED
-            | STATUS_DRAFT
-            | STATUS_PENDING_REVIEW
-            | STATUS_CHANGES_REQUESTED
+        STATUS_CREATING | STATUS_CREATE_FAILED | STATUS_DRAFT | STATUS_PUBLISHED
     ) || has_downstream_work
     {
         return Err(ApiError::conflict(
-            "需求已进入评审或已有设计、开发、测试记录，不能删除；如不再要做，请把它移出本期范围",
+            "需求已发布或已有设计、开发、测试记录，不能删除；如不再要做，请把它移出本期范围",
         ));
     }
     // 附件正文和通知不在需求行里，删需求时一起清掉；会话记录随需求行一起消失。
@@ -1002,6 +959,7 @@ pub fn delete_requirement(
         notification.requirement_id.as_deref() != Some(requirement.id.as_str())
     });
     snap.requirements.remove(index);
+    recompute_iteration_schedule(snap, &requirement.iteration_id);
     snap.push_event(
         Some(&actor.id),
         "requirement.deleted",
@@ -1208,96 +1166,227 @@ pub fn session_type_label(kind: &str) -> &'static str {
     }
 }
 
-/// 提交时顺带定下的分工。都可省略：不指定就留待认领，不替用户做决定。
+// ---------------------------------------------------------------------------
+// 认领工期与自动排期
+// ---------------------------------------------------------------------------
+
+/// 认领或之后调整工期时的入参：预计人天与结束日期二选一或都给（人天优先）。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SubmitAssignments {
+pub struct WorkPlanInput {
+    /// work-plan 端点用：design | dev | test；认领端点可省略。
     #[serde(default)]
-    pub designer_id: Option<String>,
+    pub kind: Option<String>,
     #[serde(default)]
-    pub tester_id: Option<String>,
+    pub platform_id: Option<String>,
     #[serde(default)]
-    pub dev: Vec<SubmitDevAssignment>,
+    pub estimate_days: Option<f64>,
+    #[serde(default)]
+    pub end_date: Option<String>,
+    #[serde(default)]
+    pub clear_estimate: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubmitDevAssignment {
-    pub platform_id: String,
-    pub assignee_id: String,
-}
-
-/// 提交时顺带确认需求范围：涉及端和是否需要设计。两者都可省略，省略表示不改。
-fn apply_submit_scope(
-    requirement: &mut Requirement,
-    platforms: &[Platform],
-    platform_ids: Option<Vec<String>>,
-    design_not_needed: Option<bool>,
-) -> Result<(), ApiError> {
-    if let Some(raw_ids) = platform_ids {
-        let mut ids: Vec<String> = Vec::new();
-        for id in raw_ids {
-            let id = id.trim();
-            if !id.is_empty() && !ids.iter().any(|known| known == id) {
-                ids.push(id.to_string());
-            }
-        }
-        if ids.is_empty() {
-            return Err(ApiError::bad("至少保留一个涉及端"));
-        }
-        for id in &ids {
-            if !platforms
-                .iter()
-                .any(|platform| platform.active && &platform.id == id)
-            {
-                return Err(ApiError::bad(format!("平台不存在或已归档：{id}")));
-            }
-        }
-        if ids != requirement.platform_ids {
-            // 已经有开发分工时改端会悄悄丢掉别人的任务，直接拒绝；先把任务收回来再改。
-            if requirement
-                .dev_tasks
-                .iter()
-                .any(|task| task.assignee_id.is_some() || task.started_at.is_some())
-            {
-                return Err(ApiError::conflict("已经有开发任务，不能再改涉及端"));
-            }
-            requirement
-                .dev_tasks
-                .retain(|task| ids.iter().any(|id| id == &task.platform_id));
-            requirement.platform_ids = ids;
-        }
+fn validate_estimate_days(days: f64) -> Result<f64, ApiError> {
+    if !days.is_finite() || days <= 0.0 || days > 365.0 {
+        return Err(ApiError::bad("预计工期必须是 0 到 365 之间的人天"));
     }
-    if let Some(not_needed) = design_not_needed {
-        if not_needed {
-            if requirement.designer_id.is_some()
-                || requirement.design_status != DESIGN_UNCLAIMED
-                || requirement
-                    .artifacts
-                    .iter()
-                    .any(|artifact| artifact.kind == "design")
-                || !requirement.design_versions.is_empty()
-            {
-                return Err(ApiError::conflict("设计已认领或已交付，不能标记为无需设计"));
-            }
-            requirement.design_status = DESIGN_NONE.to_string();
-        } else if requirement.design_status == DESIGN_NONE {
-            requirement.design_status = DESIGN_UNCLAIMED.to_string();
-        }
-    }
-    Ok(())
+    Ok(days)
 }
 
-#[allow(clippy::too_many_arguments)]
+fn day_text(day: chrono::NaiveDate) -> String {
+    day.format("%Y-%m-%d").to_string()
+}
+
+fn claims_of_requirement(requirement: &Requirement) -> Vec<schedule::PlanClaim> {
+    let mut claims = Vec::new();
+    if requirement.status == STATUS_CANCELLED || !requirement.in_scope {
+        return claims;
+    }
+    if let Some(user_id) = &requirement.designer_id {
+        claims.push(schedule::PlanClaim {
+            key: format!("{}|design", requirement.id),
+            user_id: user_id.clone(),
+            estimate_days: requirement.design_estimate_days,
+            claimed_at: requirement.design_claimed_at.clone(),
+            sort_key: format!("{}-1-design", requirement.code),
+        });
+    }
+    for task in &requirement.dev_tasks {
+        let Some(user_id) = &task.assignee_id else {
+            continue;
+        };
+        claims.push(schedule::PlanClaim {
+            key: format!("{}|dev|{}", requirement.id, task.platform_id),
+            user_id: user_id.clone(),
+            estimate_days: task.estimate_days,
+            claimed_at: task.claimed_at.clone().or_else(|| task.started_at.clone()),
+            sort_key: format!("{}-2-dev-{}", requirement.code, task.platform_id),
+        });
+    }
+    if let Some(user_id) = &requirement.tester_id {
+        claims.push(schedule::PlanClaim {
+            key: format!("{}|test", requirement.id),
+            user_id: user_id.clone(),
+            estimate_days: requirement.test_estimate_days,
+            claimed_at: requirement.test_claimed_at.clone(),
+            sort_key: format!("{}-3-test", requirement.code),
+        });
+    }
+    claims
+}
+
+fn iteration_claims(
+    snap: &Snapshot,
+    iteration_id: &str,
+    exclude_key: Option<&str>,
+) -> Vec<schedule::PlanClaim> {
+    snap.requirements
+        .iter()
+        .filter(|requirement| requirement.iteration_id == iteration_id)
+        .flat_map(claims_of_requirement)
+        .filter(|claim| Some(claim.key.as_str()) != exclude_key)
+        .collect()
+}
+
+/// 按结束日期反推工期：优先用该认领已有的计划开始日，否则按该人已有任务
+/// 推算下一个可用开工日（和自动排期同一套规则）。
+fn estimate_from_end_date(
+    snap: &Snapshot,
+    requirement: &Requirement,
+    key: &str,
+    user_id: &str,
+    existing_start: Option<&str>,
+    end_text: &str,
+) -> Result<f64, ApiError> {
+    let end = schedule::parse_day(end_text)
+        .ok_or_else(|| ApiError::bad("结束日期格式应为 YYYY-MM-DD"))?;
+    let iteration_start = snap
+        .iterations
+        .iter()
+        .find(|iteration| iteration.id == requirement.iteration_id)
+        .and_then(|iteration| schedule::parse_day(&iteration.start_date));
+    let start = existing_start
+        .and_then(schedule::parse_day)
+        .or_else(|| {
+            let claims = iteration_claims(snap, &requirement.iteration_id, Some(key));
+            schedule::next_free_date(iteration_start, &claims, user_id)
+        })
+        .ok_or_else(|| ApiError::bad("迭代还没有开始日期，无法按结束日期反推工期"))?;
+    let days = (end - start).num_days() + 1;
+    if days <= 0 {
+        return Err(ApiError::bad("结束日期不能早于开工日期"));
+    }
+    validate_estimate_days(days as f64)
+}
+
+/// 认领/改工期时统一解析：clear > estimateDays > endDate > 保留原值。
+fn resolve_estimate(
+    snap: &Snapshot,
+    requirement: &Requirement,
+    key: &str,
+    user_id: &str,
+    current: Option<f64>,
+    existing_start: Option<&str>,
+    plan: &WorkPlanInput,
+) -> Result<Option<f64>, ApiError> {
+    if plan.clear_estimate {
+        return Ok(None);
+    }
+    if let Some(days) = plan.estimate_days {
+        return Ok(Some(validate_estimate_days(days)?));
+    }
+    let end_text = plan.end_date.as_deref().map(str::trim).unwrap_or("");
+    if end_text.is_empty() {
+        return Ok(current);
+    }
+    let days = estimate_from_end_date(snap, requirement, key, user_id, existing_start, end_text)?;
+    Ok(Some(days))
+}
+
+fn claim_recompute(
+    snap: &mut Snapshot,
+    requirement_index: usize,
+) {
+    let iteration_id = snap.requirements[requirement_index].iteration_id.clone();
+    recompute_iteration_schedule(snap, &iteration_id);
+}
+
+/// 重算整个迭代的计划窗口并写回需求/开发任务。
+pub fn recompute_iteration_schedule(snap: &mut Snapshot, iteration_id: &str) {
+    let Some(iteration) = snap
+        .iterations
+        .iter()
+        .find(|iteration| iteration.id == iteration_id)
+    else {
+        return;
+    };
+    let start = schedule::parse_day(&iteration.start_date);
+    let claims = iteration_claims(snap, iteration_id, None);
+    let plan = schedule::plan_iteration(start, &claims);
+    for requirement in snap
+        .requirements
+        .iter_mut()
+        .filter(|requirement| requirement.iteration_id == iteration_id)
+    {
+        let mut starts: Vec<String> = Vec::new();
+        let mut ends: Vec<String> = Vec::new();
+
+        let design = plan
+            .get(&format!("{}|design", requirement.id))
+            .copied()
+            .unwrap_or_default();
+        requirement.design_planned_start_date = design.start.map(day_text);
+        requirement.design_planned_end_date = design.end.map(day_text);
+        if let (Some(start), Some(end)) = (
+            requirement.design_planned_start_date.clone(),
+            requirement.design_planned_end_date.clone(),
+        ) {
+            starts.push(start);
+            ends.push(end);
+        }
+
+        for task in &mut requirement.dev_tasks {
+            let window = plan
+                .get(&format!("{}|dev|{}", requirement.id, task.platform_id))
+                .copied()
+                .unwrap_or_default();
+            task.planned_start_date = window.start.map(day_text);
+            task.planned_end_date = window.end.map(day_text);
+            if let (Some(start), Some(end)) = (
+                task.planned_start_date.clone(),
+                task.planned_end_date.clone(),
+            ) {
+                starts.push(start);
+                ends.push(end);
+            }
+        }
+
+        let test = plan
+            .get(&format!("{}|test", requirement.id))
+            .copied()
+            .unwrap_or_default();
+        requirement.test_planned_start_date = test.start.map(day_text);
+        requirement.test_planned_end_date = test.end.map(day_text);
+        if let (Some(start), Some(end)) = (
+            requirement.test_planned_start_date.clone(),
+            requirement.test_planned_end_date.clone(),
+        ) {
+            starts.push(start);
+            ends.push(end);
+        }
+
+        requirement.planned_start_date = starts.into_iter().min();
+        requirement.planned_end_date = ends.into_iter().max();
+    }
+}
+
 pub fn submit_requirement(
     snap: &mut Snapshot,
     actor: &User,
     reference: &str,
     summary: Option<&str>,
     prototype_files: Vec<PrototypeVersionFile>,
-    platform_ids: Option<Vec<String>>,
-    design_not_needed: Option<bool>,
-    assignments: SubmitAssignments,
 ) -> Result<Requirement, ApiError> {
     let index = req_index(snap, reference, actor)?;
     check_not_creating(&snap.requirements[index], "提交")?;
@@ -1312,22 +1401,16 @@ pub fn submit_requirement(
             "只有需求负责人或负责人/管理员可以提交这个需求",
         ));
     }
-    // 待评审中也能再提交：相当于在这版需求上做变更，直接生成下一个版本
-    // （v2、v3…），评审按最新一版重新开始，上一版的会签记录保留但不再计数。
+    // 已发布后也能再提交：相当于在这版需求上做变更，直接生成下一个版本
+    // （v2、v3…），已有认领和排期保持不变。
     if !matches!(
         snap.requirements[index].status.as_str(),
-        STATUS_DRAFT | STATUS_CHANGES_REQUESTED | STATUS_BACKLOG | STATUS_PENDING_REVIEW
+        STATUS_DRAFT | STATUS_BACKLOG | STATUS_PUBLISHED
     ) {
         return Err(ApiError::conflict(
-            "当前状态不能提交：草稿、待修改、已暂缓或待评审中的需求可以提交（待评审中再提交会生成新版本）",
+            "当前状态不能提交：草稿、已暂缓或已发布的需求可以再次提交（会生成新版本）",
         ));
     }
-    apply_submit_scope(
-        &mut snap.requirements[index],
-        &snap.platforms,
-        platform_ids,
-        design_not_needed,
-    )?;
     let version = snap.requirements[index].versions.len() as u32 + 1;
     // 原型版本只能引用这条需求自己的原型附件：附件 ID 是客户端传的，不能
     // 直接信；顺手挡住重名，免得版本里出现两屏同名文件。
@@ -1359,27 +1442,6 @@ pub fn submit_requirement(
         .filter(|value| !value.is_empty())
         .map(String::from)
         .unwrap_or_else(|| format!("v{version} 提交"));
-    // 会签人不能为空：否则任何负责人一次 approve 就能把需求变成已通过。
-    // 需求没配会签人时继承迭代配置，再退回到全体负责人。
-    let fallback_reviewers = {
-        let iteration = snap
-            .iterations
-            .iter()
-            .find(|item| item.id == snap.requirements[index].iteration_id)
-            .map(|item| item.reviewer_ids.clone())
-            .unwrap_or_default();
-        if iteration.is_empty() {
-            planner_ids(snap)
-        } else {
-            iteration
-        }
-    };
-    if snap.requirements[index].reviewer_ids.is_empty() {
-        snap.requirements[index].reviewer_ids = fallback_reviewers;
-    }
-    if snap.requirements[index].reviewer_ids.is_empty() {
-        return Err(ApiError::bad("迭代还没有配置会签人，请先在迭代设置里指定"));
-    }
     let document_snapshot = snap.requirements[index].document.clone();
     snap.requirements[index].versions.push(Version {
         version,
@@ -1398,607 +1460,52 @@ pub fn submit_requirement(
                 created_by: actor.id.clone(),
             });
     }
-    snap.requirements[index].status = STATUS_PENDING_REVIEW.to_string();
-    snap.requirements[index].in_scope = false;
-    snap.requirements[index].updated_at = crate::now_iso();
-    // 提交时定分工：只落用户明确选的人；没选的角色保持待认领。
-    let mut assigned_notices: Vec<(String, &'static str, String, String)> = Vec::new();
-    if let Some(raw) = assignments.designer_id.as_deref() {
-        let id = raw.trim();
-        if !id.is_empty() {
-            let uid = {
-                let user = snap
-                    .active_user(id)
-                    .ok_or_else(|| ApiError::bad("设计负责人不存在或已停用"))?;
-                if !user.can_design() {
-                    return Err(ApiError::bad(format!(
-                        "{} 没有设计身份，不能指派为设计负责人",
-                        user.name
-                    )));
-                }
-                user.id.clone()
-            };
-            if snap.requirements[index].design_status == DESIGN_NONE {
-                return Err(ApiError::conflict("这条需求标记为无需设计"));
-            }
-            snap.requirements[index].designer_id = Some(uid.clone());
-            snap.requirements[index].design_status = DESIGN_DESIGNING.to_string();
-            assigned_notices.push((
-                uid,
-                "design_assigned",
-                format!("{} 指派了设计", snap.requirements[index].code),
-                format!(
-                    "{}「{}」的设计由你负责。",
-                    snap.requirements[index].code, snap.requirements[index].title
-                ),
-            ));
-        }
+    let at = crate::now_iso();
+    snap.requirements[index].status = STATUS_PUBLISHED.to_string();
+    snap.requirements[index].in_scope = true;
+    if snap.requirements[index].published_at.is_none() {
+        snap.requirements[index].published_at = Some(at.clone());
     }
-    let mut seen_platforms: Vec<String> = Vec::new();
-    for item in &assignments.dev {
-        let platform_id = item.platform_id.trim().to_string();
-        if platform_id.is_empty() || seen_platforms.iter().any(|id| id == &platform_id) {
-            continue;
-        }
-        check_platform(&snap.requirements[index], &platform_id)?;
-        let (uid, uname, wrong_platform) = {
-            let user = snap
-                .active_user(item.assignee_id.trim())
-                .ok_or_else(|| ApiError::bad("开发负责人不存在或已停用"))?;
-            if !(user.can_dev() || user.can_plan()) {
-                return Err(ApiError::bad(format!(
-                    "{} 没有开发身份，不能指派为开发负责人",
-                    user.name
-                )));
-            }
-            let wrong_platform =
-                !user.platforms.is_empty() && !user.can_plan() && !user.owns_platform(&platform_id);
-            (user.id.clone(), user.name.clone(), wrong_platform)
-        };
-        if wrong_platform {
-            return Err(ApiError::bad(format!(
-                "{} 不负责这个平台，不能指派为开发负责人",
-                uname
-            )));
-        }
-        snap.requirements[index].ensure_dev_tasks();
-        if snap.requirements[index]
-            .dev_tasks
-            .iter()
-            .any(|task| task.platform_id == platform_id && task.status == DEV_DONE)
-        {
-            return Err(ApiError::conflict("开发任务已完成，请先重开再改派"));
-        }
-        if let Some(task) = snap.requirements[index].dev_task_mut(&platform_id) {
-            task.assignee_id = Some(uid.clone());
-            if task.status == DEV_UNASSIGNED {
-                task.status = DEV_ASSIGNED.to_string();
-            }
-        }
-        seen_platforms.push(platform_id.clone());
-        let platform_label = platform_display_name(snap, &platform_id);
-        assigned_notices.push((
-            uid,
-            "dev_assigned",
-            format!("{} 指派了开发任务", snap.requirements[index].code),
-            format!(
-                "{}「{}」的 {} 平台开发任务指派给你。",
-                snap.requirements[index].code, snap.requirements[index].title, platform_label
-            ),
-        ));
-    }
-    if let Some(raw) = assignments.tester_id.as_deref() {
-        let id = raw.trim();
-        if !id.is_empty() {
-            let uid = {
-                let user = snap
-                    .active_user(id)
-                    .ok_or_else(|| ApiError::bad("测试负责人不存在或已停用"))?;
-                if !user.can_test() {
-                    return Err(ApiError::bad(format!(
-                        "{} 没有测试身份，不能指派为测试负责人",
-                        user.name
-                    )));
-                }
-                user.id.clone()
-            };
-            snap.requirements[index].tester_id = Some(uid.clone());
-            assigned_notices.push((
-                uid,
-                "test_assigned",
-                format!("{} 指派了测试", snap.requirements[index].code),
-                format!(
-                    "{}「{}」的测试由你负责。",
-                    snap.requirements[index].code, snap.requirements[index].title
-                ),
-            ));
-        }
-    }
+    snap.requirements[index].updated_at = at;
+    let iteration_id = snap.requirements[index].iteration_id.clone();
+    recompute_iteration_schedule(snap, &iteration_id);
     let requirement = snap.requirements[index].clone();
-    let reviewers = requirement.reviewer_ids.clone();
-    for reviewer in reviewers {
+    // 发布后不再由产品指派：通知设计和各端开发、测试"可以认领了"。
+    let claimers: Vec<String> = snap
+        .users
+        .iter()
+        .filter(|user| {
+            user.active
+                && user.id != actor.id
+                && (user.has_role(ROLE_DESIGN) || user.has_role(ROLE_DEV) || user.has_role(ROLE_QA))
+        })
+        .map(|user| user.id.clone())
+        .collect();
+    for claimer in claimers {
         snap.notify(
-            &reviewer,
-            "review_requested",
+            &claimer,
+            "requirement.published",
             Some(&requirement.id),
-            &format!("{} 等待评审", requirement.code),
+            &format!("{} 已发布，可认领", requirement.code),
             &format!(
-                "{}「{}」已提交 v{}，请评审。",
-                requirement.code, requirement.title, version
+                "v{version}：{}。设计、各端开发、测试可以自己认领并填工期。",
+                requirement.title
             ),
         );
     }
-    for (user_id, kind, title, body) in assigned_notices {
-        if user_id != actor.id {
-            snap.notify(&user_id, kind, Some(&requirement.id), &title, &body);
-        }
-    }
     snap.push_event(
         Some(&actor.id),
-        "requirement.submitted",
+        "requirement.published",
         Some(&requirement.id),
         Some(&requirement.iteration_id),
         json!({
             "code": requirement.code,
             "version": version,
-            "platformIds": requirement.platform_ids,
-            "designStatus": requirement.design_status,
-            "designerId": requirement.designer_id,
-            "testerId": requirement.tester_id,
-            "dev": requirement.dev_tasks.iter()
-                .filter_map(|task| task.assignee_id.as_ref().map(|assignee| json!({"platformId": task.platform_id, "assigneeId": assignee})))
-                .collect::<Vec<_>>(),
-        }),
-    );
-    Ok(requirement)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReviewInput {
-    pub decision: String,
-    #[serde(default)]
-    pub comment: String,
-}
-
-pub fn review_requirement(
-    snap: &mut Snapshot,
-    actor: &User,
-    reference: &str,
-    input: ReviewInput,
-) -> Result<(Requirement, Review), ApiError> {
-    let index = req_index(snap, reference, actor)?;
-    check_not_creating(&snap.requirements[index], "评审")?;
-    if snap.requirements[index].status != STATUS_PENDING_REVIEW {
-        return Err(ApiError::conflict(format!(
-            "只有待评审的需求可以评审，当前是「{}」",
-            status_label(&snap.requirements[index].status)
-        )));
-    }
-    let reviewers = &snap.requirements[index].reviewer_ids;
-    if reviewers.is_empty() {
-        return Err(ApiError::conflict(
-            "需求还没有配置会签人，请先在迭代设置或 /req-reviewers 里指定",
-        ));
-    }
-    let submitter = snap.requirements[index]
-        .versions
-        .last()
-        .map(|version| version.by.as_str());
-    if submitter == Some(actor.id.as_str()) && !actor.has_role(ROLE_ADMIN) {
-        return Err(ApiError::forbidden("不能评审自己提交的需求"));
-    }
-    let allowed = actor.has_role(ROLE_ADMIN) || reviewers.contains(&actor.id);
-    if !allowed {
-        return Err(ApiError::forbidden(format!(
-            "{} 不在这个需求的会签人列表里",
-            actor.name
-        )));
-    }
-    let decision = match input.decision.as_str() {
-        "approve" | "approved" | "通过" => "approved",
-        "reject" | "rejected" | "退回" => "rejected",
-        "comment" | "comment_only" | "评论" => "comment",
-        _ => return Err(ApiError::bad("decision 只能是 approve / reject / comment")),
-    };
-    let round = snap.requirements[index].versions.len() as u32;
-    if round == 0 {
-        return Err(ApiError::conflict("需求还没有提交版本，不能评审"));
-    }
-    if snap.requirements[index]
-        .reviews
-        .iter()
-        .any(|review| review.version == round && review.by == actor.id)
-    {
-        return Err(ApiError::conflict(format!(
-            "{} 已经评审过当前版本 v{}",
-            actor.name, round
-        )));
-    }
-    let comment = input.comment.trim();
-    if comment.chars().count() > 4000 {
-        return Err(ApiError::bad("评审意见不能超过 4000 字"));
-    }
-    let review = Review {
-        id: format!("review-{}", uuid::Uuid::new_v4()),
-        version: round,
-        decision: decision.to_string(),
-        comment: comment.to_string(),
-        at: crate::now_iso(),
-        by: actor.id.clone(),
-    };
-    snap.requirements[index].reviews.push(review.clone());
-    if decision == "comment" {
-        // 仅评论留痕：不改状态、不计入会签，也不阻塞流程。
-        snap.requirements[index].updated_at = crate::now_iso();
-        let requirement_id = snap.requirements[index].id.clone();
-        let iteration_id = snap.requirements[index].iteration_id.clone();
-        snap.mark_requirement_notifications_read(&actor.id, &requirement_id);
-        snap.push_event(
-            Some(&actor.id),
-            "requirement.review_commented",
-            Some(&requirement_id),
-            Some(&iteration_id),
-            json!({ "version": round }),
-        );
-        return Ok((snap.requirements[index].clone(), review));
-    }
-    let reviewer_ids = snap.requirements[index].reviewer_ids.clone();
-    let (rejected, approved_count) = {
-        let mut rejected = false;
-        let mut approved: HashSet<String> = HashSet::new();
-        for item in snap.requirements[index]
-            .reviews
-            .iter()
-            .filter(|item| item.version == round)
-        {
-            if item.decision == "rejected" {
-                rejected = true;
-            }
-            if item.decision == "approved" {
-                approved.insert(item.by.clone());
-            }
-        }
-        let count = reviewer_ids
-            .iter()
-            .filter(|id| approved.contains(*id))
-            .count();
-        (rejected, count)
-    };
-    let all_approved = if reviewer_ids.is_empty() {
-        decision == "approved"
-    } else {
-        let approved: HashSet<String> = snap.requirements[index]
-            .reviews
-            .iter()
-            .filter(|item| item.version == round && item.decision == "approved")
-            .map(|item| item.by.clone())
-            .collect();
-        reviewer_ids
-            .iter()
-            .all(|reviewer| approved.contains(reviewer))
-    };
-    if rejected {
-        snap.requirements[index].status = STATUS_CHANGES_REQUESTED.to_string();
-        snap.requirements[index].in_scope = false;
-    } else if all_approved {
-        snap.requirements[index].status = STATUS_APPROVED.to_string();
-        snap.requirements[index].in_scope = true;
-    } else {
-        snap.requirements[index].status = STATUS_PENDING_REVIEW.to_string();
-    }
-    snap.requirements[index].updated_at = crate::now_iso();
-    let requirement = snap.requirements[index].clone();
-    snap.mark_requirement_notifications_read(&actor.id, &requirement.id);
-    let waiting = reviewer_ids.len().saturating_sub(approved_count);
-    snap.notify(
-        &requirement.owner_id,
-        "review_updated",
-        Some(&requirement.id),
-        &format!(
-            "{} 评审{}",
-            requirement.code,
-            if decision == "approved" {
-                "通过"
-            } else {
-                "退回"
-            }
-        ),
-        &format!(
-            "{}「{}」：{} {}。{}",
-            requirement.code,
-            requirement.title,
-            actor.name,
-            if decision == "approved" {
-                "通过"
-            } else {
-                "退回"
-            },
-            if requirement.status == STATUS_PENDING_REVIEW {
-                format!("还有 {waiting} 位会签人待确认。")
-            } else {
-                format!("当前状态：{}。", status_label(&requirement.status))
-            }
-        ),
-    );
-    let approved_ids: HashSet<&str> = requirement
-        .reviews
-        .iter()
-        .filter(|review| review.version == round && review.decision == "approved")
-        .map(|review| review.by.as_str())
-        .collect();
-    for reviewer in &reviewer_ids {
-        if reviewer != &actor.id
-            && !approved_ids.contains(reviewer.as_str())
-            && requirement.status == STATUS_PENDING_REVIEW
-        {
-            snap.notify(
-                reviewer,
-                "review_requested",
-                Some(&requirement.id),
-                &format!("{} 等待你评审", requirement.code),
-                &format!("仍有 {waiting} 位会签人待确认。"),
-            );
-        }
-    }
-    snap.push_event(
-        Some(&actor.id),
-        "requirement.reviewed",
-        Some(&requirement.id),
-        Some(&requirement.iteration_id),
-        json!({"decision": decision, "version": round, "status": requirement.status}),
-    );
-    Ok((requirement, review))
-}
-
-pub fn set_reviewers(
-    snap: &mut Snapshot,
-    actor: &User,
-    reference: &str,
-    reviewer_ids: Vec<String>,
-) -> Result<Requirement, ApiError> {
-    require_plan(actor, "设置会签人的")?;
-    let index = req_index(snap, reference, actor)?;
-    if snap.requirements[index].status != STATUS_PENDING_REVIEW {
-        return Err(ApiError::conflict("只有待评审的需求可以设置会签人"));
-    }
-    let mut seen = HashSet::new();
-    let mut clean = Vec::new();
-    for id in reviewer_ids {
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        let user = snap
-            .active_user(&id)
-            .ok_or_else(|| ApiError::bad(format!("用户「{id}」不存在或已停用")))?;
-        if !user.can_plan() {
-            return Err(ApiError::bad(format!(
-                "{} 不是负责人/管理员，不能作为会签人",
-                user.name
-            )));
-        }
-        clean.push(id);
-    }
-    if clean.is_empty() {
-        return Err(ApiError::bad(
-            "至少需要一名会签人；留空会让任何负责人一次通过就结束评审",
-        ));
-    }
-    let previous = snap.requirements[index].reviewer_ids.clone();
-    let unchanged = previous.len() == clean.len() && previous.iter().all(|id| clean.contains(id));
-    let round = snap.requirements[index].versions.len() as u32;
-    // 本轮已经投过 reject 的会签人不能被移出列表：否则负责人先把驳回意见“删掉”，
-    // 剩下的会签人全通过时需求就直接变成已通过，评审等于被绕过。
-    let rejected_out = snap.requirements[index].reviews.iter().any(|review| {
-        review.version == round
-            && review.decision == "rejected"
-            && previous.contains(&review.by)
-            && !clean.contains(&review.by)
-    });
-    if rejected_out {
-        return Err(ApiError::conflict(
-            "本轮已有会签人退回，不能把退回人移出会签列表；请让产品修改后重新提交",
-        ));
-    }
-    snap.requirements[index].reviewer_ids = clean.clone();
-    let mut approved: HashSet<String> = HashSet::new();
-    let mut rejected = false;
-    for review in snap.requirements[index]
-        .reviews
-        .iter()
-        .filter(|review| review.version == round && clean.contains(&review.by))
-    {
-        if review.decision == "rejected" {
-            rejected = true;
-        } else if review.decision == "approved" {
-            approved.insert(review.by.clone());
-        }
-    }
-    if rejected {
-        snap.requirements[index].status = STATUS_CHANGES_REQUESTED.to_string();
-        snap.requirements[index].in_scope = false;
-    } else if !clean.is_empty() && clean.iter().all(|id| approved.contains(id)) {
-        snap.requirements[index].status = STATUS_APPROVED.to_string();
-        snap.requirements[index].in_scope = true;
-    } else {
-        snap.requirements[index].status = STATUS_PENDING_REVIEW.to_string();
-    }
-    snap.requirements[index].updated_at = crate::now_iso();
-    let requirement = snap.requirements[index].clone();
-    for reviewer in if unchanged { Vec::new() } else { clean } {
-        snap.notify(
-            &reviewer,
-            "review_requested",
-            Some(&requirement.id),
-            &format!("{} 等待你评审", requirement.code),
-            &format!(
-                "{}「{}」已提交会签，请评审。",
-                requirement.code, requirement.title
-            ),
-        );
-    }
-    snap.push_event(
-        Some(&actor.id),
-        "requirement.reviewers_set",
-        Some(&requirement.id),
-        Some(&requirement.iteration_id),
-        json!({"reviewerIds": requirement.reviewer_ids}),
-    );
-    Ok(requirement)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScheduleInput {
-    pub start_date: Option<String>,
-    pub end_date: Option<String>,
-    /// 排期时按端填的估时（人天）；不传就保持原值。
-    #[serde(default)]
-    pub estimates: Vec<EstimateInput>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EstimateInput {
-    pub platform_id: String,
-    pub days: f64,
-    /// 该端的排期窗口（可选），用于多端并行排期与联调先后。
-    #[serde(default)]
-    pub start_date: Option<String>,
-    #[serde(default)]
-    pub end_date: Option<String>,
-    /// 依赖的其他端 platform_id。
-    #[serde(default)]
-    pub depends_on: Vec<String>,
-}
-
-pub fn schedule_requirement(
-    snap: &mut Snapshot,
-    actor: &User,
-    reference: &str,
-    input: ScheduleInput,
-) -> Result<Requirement, ApiError> {
-    require_plan(actor, "排期需求的")?;
-    let index = req_index(snap, reference, actor)?;
-    check_not_creating(&snap.requirements[index], "排期")?;
-    ensure_status(
-        &snap.requirements[index],
-        &[STATUS_APPROVED, STATUS_SCHEDULED],
-        "排期",
-    )?;
-    if !snap.requirements[index].in_scope {
-        return Err(ApiError::conflict("需求不在本期范围内，先用范围调整纳入"));
-    }
-    let start = match input.start_date.as_deref() {
-        Some(value) => Some(validate_date(Some(value), "开始日期")?),
-        None => snap.requirements[index].planned_start_date.clone(),
-    };
-    let end = match input.end_date.as_deref() {
-        Some(value) => Some(validate_date(Some(value), "结束日期")?),
-        None => snap.requirements[index].planned_end_date.clone(),
-    };
-    if start.as_deref().unwrap_or("").is_empty() && end.as_deref().unwrap_or("").is_empty() {
-        return Err(ApiError::bad("至少给出开始日期或结束日期"));
-    }
-    if let (Some(start), Some(end)) = (&start, &end) {
-        if !start.is_empty() && !end.is_empty() && start > end {
-            return Err(ApiError::bad("开始日期不能晚于结束日期"));
-        }
-    }
-    // 估时按端记在开发任务上；平台和数值先全部校验完再落，免得排期写成一半。
-    if !input.estimates.is_empty() {
-        for item in &input.estimates {
-            if !snap.requirements[index]
-                .platform_ids
-                .contains(&item.platform_id)
-            {
-                return Err(ApiError::bad(format!(
-                    "平台 {} 不在需求涉及范围内",
-                    item.platform_id
-                )));
-            }
-            if !item.days.is_finite() || item.days <= 0.0 || item.days > 365.0 {
-                return Err(ApiError::bad("估时要在 0~365 人天之间"));
-            }
-            for dep in &item.depends_on {
-                if dep == &item.platform_id {
-                    return Err(ApiError::bad("不能依赖自己这个端"));
-                }
-                if !snap.requirements[index].platform_ids.contains(dep) {
-                    return Err(ApiError::bad(format!("依赖的端 {dep} 不在需求涉及范围内")));
-                }
-            }
-        }
-        snap.requirements[index].ensure_dev_tasks();
-        for item in &input.estimates {
-            let depends_on = item.depends_on.clone();
-            let start = match item.start_date.as_deref() {
-                Some(value) => Some(validate_date(Some(value), "开始日期")?),
-                None => None,
-            };
-            let end = match item.end_date.as_deref() {
-                Some(value) => Some(validate_date(Some(value), "结束日期")?),
-                None => None,
-            };
-            if let (Some(start), Some(end)) = (&start, &end) {
-                if !start.is_empty() && !end.is_empty() && start > end {
-                    return Err(ApiError::bad("按端排期的开始日期不能晚于结束日期"));
-                }
-            }
-            if let Some(task) = snap.requirements[index].dev_task_mut(&item.platform_id) {
-                task.estimate_days = Some(item.days);
-                task.planned_start_date = start.filter(|value| !value.is_empty());
-                task.planned_end_date = end.filter(|value| !value.is_empty());
-                task.depends_on = depends_on;
-            }
-        }
-    }
-    snap.requirements[index].planned_start_date = start.filter(|value| !value.is_empty());
-    snap.requirements[index].planned_end_date = end.filter(|value| !value.is_empty());
-    if snap.requirements[index].status == STATUS_APPROVED {
-        snap.requirements[index].status = STATUS_SCHEDULED.to_string();
-    }
-    snap.requirements[index].scheduled_at = Some(crate::now_iso());
-    snap.requirements[index].scheduled_by = Some(actor.id.clone());
-    snap.requirements[index].updated_at = crate::now_iso();
-    let requirement = snap.requirements[index].clone();
-    let mut estimates = serde_json::Map::new();
-    for task in &requirement.dev_tasks {
-        if let Some(days) = task.estimate_days {
-            estimates.insert(task.platform_id.clone(), json!(days));
-        }
-    }
-    let estimate_total: f64 = requirement
-        .dev_tasks
-        .iter()
-        .filter_map(|task| task.estimate_days)
-        .sum();
-    let estimate_note = if estimate_total > 0.0 {
-        format!("估时合计 {} 人天。", estimate_total)
-    } else {
-        String::new()
-    };
-    snap.notify(
-        &requirement.owner_id,
-        "requirement.scheduled",
-        Some(&requirement.id),
-        &format!("{} 已排期", requirement.code),
-        &format!(
-            "计划 {} ~ {}。{}",
-            requirement.planned_start_date.as_deref().unwrap_or("待定"),
-            requirement.planned_end_date.as_deref().unwrap_or("待定"),
-            estimate_note
-        ),
-    );
-    snap.push_event(
-        Some(&actor.id),
-        "requirement.scheduled",
-        Some(&requirement.id),
-        Some(&requirement.iteration_id),
-        json!({
-            "startDate": requirement.planned_start_date,
-            "endDate": requirement.planned_end_date,
-            "estimates": estimates
+            "prototypeCount": requirement
+                .prototype_versions
+                .last()
+                .map(|item| item.files.len())
+                .unwrap_or(0),
         }),
     );
     Ok(requirement)
@@ -2023,10 +1530,12 @@ pub fn set_scope(
     ensure_status(
         &snap.requirements[index],
         &[
-            STATUS_APPROVED,
-            STATUS_SCHEDULED,
+            STATUS_PUBLISHED,
             STATUS_IN_PROGRESS,
             STATUS_DEV_DONE,
+            STATUS_TESTING,
+            STATUS_TEST_FAILED,
+            STATUS_TEST_PASSED,
             STATUS_BACKLOG,
         ],
         "调整范围",
@@ -2066,17 +1575,14 @@ pub fn set_scope(
             STATUS_DEV_DONE.to_string()
         } else if any_dev_started {
             STATUS_IN_PROGRESS.to_string()
-        } else if snap.requirements[index].planned_start_date.is_some()
-            || snap.requirements[index].planned_end_date.is_some()
-        {
-            STATUS_SCHEDULED.to_string()
         } else {
-            STATUS_APPROVED.to_string()
+            STATUS_PUBLISHED.to_string()
         }
     } else {
         STATUS_BACKLOG.to_string()
     };
     snap.requirements[index].updated_at = at;
+    claim_recompute(snap, index);
     let requirement = snap.requirements[index].clone();
     snap.notify(
         &requirement.owner_id,
@@ -2115,6 +1621,7 @@ pub fn claim_design(
     snap: &mut Snapshot,
     actor: &User,
     reference: &str,
+    plan: &WorkPlanInput,
 ) -> Result<Requirement, ApiError> {
     if !actor.can_design() {
         return Err(ApiError::forbidden(format!(
@@ -2123,7 +1630,7 @@ pub fn claim_design(
         )));
     }
     let index = req_index(snap, reference, actor)?;
-    check_not_creating(&snap.requirements[index], "认领设计")?;
+    check_claimable(&snap.requirements[index], "认领设计")?;
     match snap.requirements[index].design_status.as_str() {
         DESIGN_NONE => return Err(ApiError::conflict("该需求标记为无需设计")),
         DESIGN_DELIVERED => return Err(ApiError::conflict("该需求设计已交付")),
@@ -2139,9 +1646,30 @@ pub fn claim_design(
         }
         _ => {}
     }
+    let key = format!("{}|design", snap.requirements[index].id);
+    let existing_start = snap.requirements[index].design_planned_start_date.clone();
+    let estimate = resolve_estimate(
+        snap,
+        &snap.requirements[index],
+        &key,
+        &actor.id,
+        snap.requirements[index].design_estimate_days,
+        existing_start.as_deref(),
+        plan,
+    )?;
+    let at = crate::now_iso();
+    if snap.requirements[index].status == STATUS_BACKLOG {
+        snap.requirements[index].status = STATUS_PUBLISHED.to_string();
+        snap.requirements[index].in_scope = true;
+    }
     snap.requirements[index].designer_id = Some(actor.id.clone());
     snap.requirements[index].design_status = DESIGN_DESIGNING.to_string();
-    snap.requirements[index].updated_at = crate::now_iso();
+    if snap.requirements[index].design_claimed_at.is_none() {
+        snap.requirements[index].design_claimed_at = Some(at.clone());
+    }
+    snap.requirements[index].design_estimate_days = estimate;
+    snap.requirements[index].updated_at = at;
+    claim_recompute(snap, index);
     let requirement = snap.requirements[index].clone();
     snap.mark_requirement_notifications_read(&actor.id, &requirement.id);
     snap.push_event(
@@ -2149,7 +1677,7 @@ pub fn claim_design(
         "design.claimed",
         Some(&requirement.id),
         Some(&requirement.iteration_id),
-        json!({"designer": actor.id}),
+        json!({"designer": actor.id, "estimateDays": estimate}),
     );
     Ok(requirement)
 }
@@ -2319,8 +1847,14 @@ pub fn reset_design(
     snap.requirements[index].design_versions.clear();
     snap.requirements[index].designer_id = None;
     snap.requirements[index].design_status = DESIGN_UNCLAIMED.to_string();
+    snap.requirements[index].design_claimed_at = None;
+    snap.requirements[index].design_estimate_days = None;
+    snap.requirements[index].design_planned_start_date = None;
+    snap.requirements[index].design_planned_end_date = None;
     snap.requirements[index].design_delivered_at = None;
     snap.requirements[index].design_updated_at = None;
+    snap.requirements[index].updated_at = crate::now_iso();
+    claim_recompute(snap, index);
     // 会话记录归档而不是删除：旧对话仍留在 DSH 历史里，需求页不再挂着它。
     for session in &mut snap.requirements[index].sessions {
         if session.kind == "design" {
@@ -2369,15 +1903,37 @@ fn check_dev_status(requirement: &Requirement, action: &str) -> Result<(), ApiEr
     ensure_status(
         requirement,
         &[
-            STATUS_APPROVED,
-            STATUS_SCHEDULED,
+            STATUS_PUBLISHED,
+            STATUS_BACKLOG,
             STATUS_IN_PROGRESS,
             STATUS_DEV_DONE,
+            STATUS_TESTING,
             STATUS_TEST_FAILED,
             STATUS_TEST_PASSED,
         ],
         action,
     )
+}
+
+/// 认领的统一前置条件：只管"能不能参与"，不管别人做到哪一步。
+/// 草稿/创建中看不到；冻结、已上线、完成、取消不再接受新认领。
+fn check_claimable(requirement: &Requirement, action: &str) -> Result<(), ApiError> {
+    if matches!(
+        requirement.status.as_str(),
+        STATUS_CREATING
+            | STATUS_CREATE_FAILED
+            | STATUS_DRAFT
+            | STATUS_FROZEN
+            | STATUS_RELEASED
+            | STATUS_DONE
+            | STATUS_CANCELLED
+    ) {
+        return Err(ApiError::conflict(format!(
+            "需求当前是「{}」，不能{action}",
+            status_label(&requirement.status)
+        )));
+    }
+    Ok(())
 }
 
 fn check_platform(requirement: &Requirement, platform_id: &str) -> Result<(), ApiError> {
@@ -2387,85 +1943,12 @@ fn check_platform(requirement: &Requirement, platform_id: &str) -> Result<(), Ap
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DevAssignInput {
-    pub platform_id: String,
-    pub assignee_id: String,
-}
-
-pub fn dev_assign(
-    snap: &mut Snapshot,
-    actor: &User,
-    reference: &str,
-    input: DevAssignInput,
-) -> Result<Requirement, ApiError> {
-    require_plan(actor, "指派开发的")?;
-    let index = req_index(snap, reference, actor)?;
-    check_dev_status(&snap.requirements[index], "指派开发")?;
-    check_platform(&snap.requirements[index], &input.platform_id)?;
-    let assignee = snap
-        .active_user(&input.assignee_id)
-        .ok_or_else(|| ApiError::bad("开发负责人不存在或已停用"))?;
-    if !(assignee.has_role(ROLE_DEV) || assignee.can_plan()) {
-        return Err(ApiError::bad(format!(
-            "{} 没有开发身份，不能指派为开发负责人",
-            assignee.name
-        )));
-    }
-    let assignee_name = assignee.name.clone();
-    // 被指派人如果不负责这个平台，开发会话里的后续动作全部会被平台校验挡住。
-    if !assignee.can_plan()
-        && !assignee.platforms.is_empty()
-        && !assignee.owns_platform(&input.platform_id)
-    {
-        return Err(ApiError::bad(format!(
-            "{} 不负责 {} 平台，不能指派为这个平台的开发负责人",
-            assignee_name, input.platform_id
-        )));
-    }
-    snap.requirements[index].ensure_dev_tasks();
-    if snap.requirements[index]
-        .dev_tasks
-        .iter()
-        .any(|task| task.platform_id == input.platform_id && task.status == DEV_DONE)
-    {
-        return Err(ApiError::conflict("开发任务已完成，请先重开再改派"));
-    }
-    if let Some(task) = snap.requirements[index].dev_task_mut(&input.platform_id) {
-        task.assignee_id = Some(input.assignee_id.clone());
-        if task.status == DEV_UNASSIGNED {
-            task.status = DEV_ASSIGNED.to_string();
-        }
-    }
-    snap.requirements[index].updated_at = crate::now_iso();
-    let requirement = snap.requirements[index].clone();
-    let platform_label = platform_display_name(snap, &input.platform_id);
-    snap.notify(
-        &input.assignee_id,
-        "dev_assigned",
-        Some(&requirement.id),
-        &format!("{} 指派了开发任务", requirement.code),
-        &format!(
-            "{}「{}」的 {} 平台开发任务指派给你。",
-            requirement.code, requirement.title, platform_label
-        ),
-    );
-    snap.push_event(
-        Some(&actor.id),
-        "requirement.dev_assigned",
-        Some(&requirement.id),
-        Some(&requirement.iteration_id),
-        json!({"platformId": input.platform_id, "assigneeId": input.assignee_id, "assignee": assignee_name}),
-    );
-    Ok(requirement)
-}
-
 pub fn dev_claim(
     snap: &mut Snapshot,
     actor: &User,
     reference: &str,
     platform_id: &str,
+    plan: &WorkPlanInput,
 ) -> Result<Requirement, ApiError> {
     if !actor.can_dev() {
         return Err(ApiError::forbidden(format!(
@@ -2480,8 +1963,24 @@ pub fn dev_claim(
         )));
     }
     let index = req_index(snap, reference, actor)?;
-    check_dev_status(&snap.requirements[index], "认领开发")?;
-    check_platform(&snap.requirements[index], platform_id)?;
+    check_claimable(&snap.requirements[index], "认领开发")?;
+    if !snap
+        .platforms
+        .iter()
+        .any(|platform| platform.id == platform_id && platform.active)
+    {
+        return Err(ApiError::bad("平台不存在或已归档"));
+    }
+    // 认领哪个端，哪个端才进入需求范围。
+    if !snap.requirements[index]
+        .platform_ids
+        .iter()
+        .any(|id| id == platform_id)
+    {
+        snap.requirements[index]
+            .platform_ids
+            .push(platform_id.to_string());
+    }
     snap.requirements[index].ensure_dev_tasks();
     let holder = snap.requirements[index]
         .dev_tasks
@@ -2503,13 +2002,43 @@ pub fn dev_claim(
     {
         return Err(ApiError::conflict("开发任务已完成，请先重开再认领"));
     }
+    let current_estimate = snap.requirements[index]
+        .dev_tasks
+        .iter()
+        .find(|task| task.platform_id == platform_id)
+        .and_then(|task| task.estimate_days);
+    let existing_start = snap.requirements[index]
+        .dev_tasks
+        .iter()
+        .find(|task| task.platform_id == platform_id)
+        .and_then(|task| task.planned_start_date.clone());
+    let key = format!("{}|dev|{}", snap.requirements[index].id, platform_id);
+    let estimate = resolve_estimate(
+        snap,
+        &snap.requirements[index],
+        &key,
+        &actor.id,
+        current_estimate,
+        existing_start.as_deref(),
+        plan,
+    )?;
+    let at = crate::now_iso();
+    if snap.requirements[index].status == STATUS_BACKLOG {
+        snap.requirements[index].status = STATUS_PUBLISHED.to_string();
+        snap.requirements[index].in_scope = true;
+    }
     if let Some(task) = snap.requirements[index].dev_task_mut(platform_id) {
         task.assignee_id = Some(actor.id.clone());
+        if task.claimed_at.is_none() {
+            task.claimed_at = Some(at.clone());
+        }
+        task.estimate_days = estimate;
         if task.status == DEV_UNASSIGNED {
             task.status = DEV_ASSIGNED.to_string();
         }
     }
-    snap.requirements[index].updated_at = crate::now_iso();
+    snap.requirements[index].updated_at = at;
+    claim_recompute(snap, index);
     let requirement = snap.requirements[index].clone();
     snap.mark_requirement_notifications_read(&actor.id, &requirement.id);
     snap.push_event(
@@ -2517,7 +2046,11 @@ pub fn dev_claim(
         "requirement.dev_claimed",
         Some(&requirement.id),
         Some(&requirement.iteration_id),
-        json!({"platformId": platform_id}),
+        json!({
+            "platformId": platform_id,
+            "assigneeId": actor.id,
+            "estimateDays": estimate,
+        }),
     );
     Ok(requirement)
 }
@@ -2529,18 +2062,22 @@ pub fn dev_start(
     platform_id: &str,
 ) -> Result<Requirement, ApiError> {
     let index = req_index(snap, reference, actor)?;
-    check_dev_status(&snap.requirements[index], "开始开发")?;
-    if matches!(
-        snap.requirements[index].status.as_str(),
-        STATUS_DEV_DONE | STATUS_TEST_PASSED
-    ) {
-        return Err(ApiError::conflict(
-            "开发已完成/测试已通过，不能再次开始开发；如需返工请先走重开流程",
-        ));
+    check_claimable(&snap.requirements[index], "开始开发")?;
+    if !snap
+        .platforms
+        .iter()
+        .any(|platform| platform.id == platform_id && platform.active)
+    {
+        return Err(ApiError::bad("平台不存在或已归档"));
     }
-    check_platform(&snap.requirements[index], platform_id)?;
-    if !snap.requirements[index].in_scope {
-        return Err(ApiError::conflict("需求不在本期范围内，不能开始开发"));
+    if !snap.requirements[index]
+        .platform_ids
+        .iter()
+        .any(|id| id == platform_id)
+    {
+        snap.requirements[index]
+            .platform_ids
+            .push(platform_id.to_string());
     }
     snap.requirements[index].ensure_dev_tasks();
     if let Some(task) = snap.requirements[index]
@@ -2560,7 +2097,9 @@ pub fn dev_start(
         .iter()
         .find(|task| task.platform_id == platform_id)
         .and_then(|task| task.assignee_id.clone());
-    let allowed = actor.can_plan() || assignee.as_deref() == Some(actor.id.as_str());
+    let allowed = actor.can_plan()
+        || assignee.is_none()
+        || assignee.as_deref() == Some(actor.id.as_str());
     if !allowed {
         return Err(ApiError::forbidden(format!(
             "{} 不是这个平台任务的负责人",
@@ -2573,6 +2112,9 @@ pub fn dev_start(
         if task.assignee_id.is_none() {
             task.assignee_id = Some(actor.id.clone());
         }
+        if task.claimed_at.is_none() {
+            task.claimed_at = Some(at.clone());
+        }
         task.status = DEV_IN_PROGRESS.to_string();
         if task.started_at.is_none() {
             task.started_at = Some(at.clone());
@@ -2583,6 +2125,7 @@ pub fn dev_start(
     snap.requirements[index].status = STATUS_IN_PROGRESS.to_string();
     snap.requirements[index].in_scope = true;
     snap.requirements[index].updated_at = at;
+    claim_recompute(snap, index);
     let requirement = snap.requirements[index].clone();
     if first_start
         && requirement.design_status != DESIGN_DELIVERED
@@ -2697,7 +2240,13 @@ pub fn dev_finish(
             ));
         }
     }
-    if snap.requirements[index].all_dev_done() {
+    // 已经进入测试/测试通过时，完成剩余开发不回退需求状态。
+    if snap.requirements[index].all_dev_done()
+        && matches!(
+            snap.requirements[index].status.as_str(),
+            STATUS_PUBLISHED | STATUS_IN_PROGRESS | STATUS_DEV_DONE
+        )
+    {
         snap.requirements[index].status = STATUS_DEV_DONE.to_string();
     }
     snap.requirements[index].updated_at = at;
@@ -2743,8 +2292,10 @@ pub fn dev_reopen(
     ensure_status(
         &snap.requirements[index],
         &[
+            STATUS_PUBLISHED,
             STATUS_IN_PROGRESS,
             STATUS_DEV_DONE,
+            STATUS_TESTING,
             STATUS_TEST_FAILED,
             STATUS_TEST_PASSED,
         ],
@@ -2808,6 +2359,7 @@ pub fn claim_test(
     snap: &mut Snapshot,
     actor: &User,
     reference: &str,
+    plan: &WorkPlanInput,
 ) -> Result<Requirement, ApiError> {
     if !actor.can_test() {
         return Err(ApiError::forbidden(format!(
@@ -2816,17 +2368,8 @@ pub fn claim_test(
         )));
     }
     let index = req_index(snap, reference, actor)?;
-    check_not_creating(&snap.requirements[index], "认领测试")?;
-    ensure_status(
-        &snap.requirements[index],
-        &[
-            STATUS_DEV_DONE,
-            STATUS_TESTING,
-            STATUS_TEST_FAILED,
-            STATUS_TEST_PASSED,
-        ],
-        "认领测试",
-    )?;
+    // 测试不要求开发完成：先认领自己的测试任务，工期同样进入自动排期。
+    check_claimable(&snap.requirements[index], "认领测试")?;
     if let Some(holder) = snap.requirements[index].tester_id.clone() {
         if holder != actor.id && !actor.can_plan() {
             return Err(ApiError::conflict(format!(
@@ -2835,8 +2378,33 @@ pub fn claim_test(
             )));
         }
     }
-    snap.requirements[index].tester_id = Some(actor.id.clone());
-    snap.requirements[index].updated_at = crate::now_iso();
+    let key = format!("{}|test", snap.requirements[index].id);
+    let existing_start = snap.requirements[index].test_planned_start_date.clone();
+    let estimate = resolve_estimate(
+        snap,
+        &snap.requirements[index],
+        &key,
+        &actor.id,
+        snap.requirements[index].test_estimate_days,
+        existing_start.as_deref(),
+        plan,
+    )?;
+    let at = crate::now_iso();
+    if snap.requirements[index].status == STATUS_BACKLOG {
+        snap.requirements[index].status = STATUS_PUBLISHED.to_string();
+        snap.requirements[index].in_scope = true;
+    }
+    if snap.requirements[index].tester_id.as_deref() != Some(actor.id.as_str())
+        || snap.requirements[index].test_claimed_at.is_none()
+    {
+        snap.requirements[index].tester_id = Some(actor.id.clone());
+        if snap.requirements[index].test_claimed_at.is_none() {
+            snap.requirements[index].test_claimed_at = Some(at.clone());
+        }
+    }
+    snap.requirements[index].test_estimate_days = estimate;
+    snap.requirements[index].updated_at = at;
+    claim_recompute(snap, index);
     let requirement = snap.requirements[index].clone();
     snap.mark_requirement_notifications_read(&actor.id, &requirement.id);
     snap.push_event(
@@ -2844,7 +2412,111 @@ pub fn claim_test(
         "requirement.test_claimed",
         Some(&requirement.id),
         Some(&requirement.iteration_id),
-        json!({"tester": actor.id}),
+        json!({"tester": actor.id, "estimateDays": estimate}),
+    );
+    Ok(requirement)
+}
+
+/// 认领之后单独调整工期：设计/某端开发/测试，本人或负责人可改。
+pub fn update_work_plan(
+    snap: &mut Snapshot,
+    actor: &User,
+    reference: &str,
+    input: WorkPlanInput,
+) -> Result<Requirement, ApiError> {
+    let index = req_index(snap, reference, actor)?;
+    check_claimable(&snap.requirements[index], "调整工期")?;
+    let kind = input.kind.as_deref().map(str::trim).unwrap_or("");
+    let platform_id = input
+        .platform_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let (key, user_id, current, existing_start) = match kind {
+        "design" => {
+            let user_id = snap.requirements[index]
+                .designer_id
+                .clone()
+                .ok_or_else(|| ApiError::bad("设计还没有认领"))?;
+            (
+                format!("{}|design", snap.requirements[index].id),
+                user_id,
+                snap.requirements[index].design_estimate_days,
+                snap.requirements[index].design_planned_start_date.clone(),
+            )
+        }
+        "dev" => {
+            let platform_id = platform_id.ok_or_else(|| ApiError::bad("请指定平台"))?;
+            let task = snap.requirements[index]
+                .dev_tasks
+                .iter()
+                .find(|task| task.platform_id == platform_id)
+                .ok_or_else(|| ApiError::bad("这个平台还没有认领"))?;
+            let user_id = task
+                .assignee_id
+                .clone()
+                .ok_or_else(|| ApiError::bad("这个平台还没有认领"))?;
+            (
+                format!("{}|dev|{}", snap.requirements[index].id, platform_id),
+                user_id,
+                task.estimate_days,
+                task.planned_start_date.clone(),
+            )
+        }
+        "test" => {
+            let user_id = snap.requirements[index]
+                .tester_id
+                .clone()
+                .ok_or_else(|| ApiError::bad("测试还没有认领"))?;
+            (
+                format!("{}|test", snap.requirements[index].id),
+                user_id,
+                snap.requirements[index].test_estimate_days,
+                snap.requirements[index].test_planned_start_date.clone(),
+            )
+        }
+        _ => return Err(ApiError::bad("kind 只能是 design / dev / test")),
+    };
+    if user_id != actor.id && !actor.can_plan() {
+        return Err(ApiError::forbidden("只有认领人或负责人可以调整这条工期"));
+    }
+    if input.estimate_days.is_none() && input.end_date.is_none() && !input.clear_estimate {
+        return Err(ApiError::bad("请填写预计工期或结束日期；清空请传 clearEstimate"));
+    }
+    let estimate = resolve_estimate(
+        snap,
+        &snap.requirements[index],
+        &key,
+        &user_id,
+        current,
+        existing_start.as_deref(),
+        &input,
+    )?;
+    let at = crate::now_iso();
+    match kind {
+        "design" => snap.requirements[index].design_estimate_days = estimate,
+        "dev" => {
+            if let Some(platform_id) = platform_id {
+                if let Some(task) = snap.requirements[index].dev_task_mut(platform_id) {
+                    task.estimate_days = estimate;
+                }
+            }
+        }
+        _ => snap.requirements[index].test_estimate_days = estimate,
+    }
+    snap.requirements[index].updated_at = at;
+    claim_recompute(snap, index);
+    let requirement = snap.requirements[index].clone();
+    snap.push_event(
+        Some(&actor.id),
+        "requirement.work_planned",
+        Some(&requirement.id),
+        Some(&requirement.iteration_id),
+        json!({
+            "kind": kind,
+            "platformId": platform_id,
+            "estimateDays": estimate,
+        }),
     );
     Ok(requirement)
 }
@@ -4359,7 +4031,7 @@ pub fn add_artifact(
     check_not_creating(&snap.requirements[index], "上传附件")?;
     let kind = match input.kind.trim() {
         "design" => "design",
-        // 产品原型由产品本机自动同步成附件：原型和设计稿一样要对评审/设计/
+        // 产品原型由产品本机自动同步成附件：原型和设计稿一样要对设计/
         // 开发/测试可见，不能退化成普通附件。
         "prototype" => "prototype",
         "test-report" => "test-report",
@@ -4485,14 +4157,14 @@ pub fn add_artifact(
     Ok(meta)
 }
 
-/// 需求参与人：负责人、设计师、会签人、开发负责人、建过会话的人、写过评审/测试的人，
+/// 需求参与人：负责人、设计师、测试负责人、开发负责人、建过会话的人、跑过测试的人，
 /// 以及负责人/管理员。设计稿、原型、测试报告本来就镜像到全团队本机，不做限制；
 /// 普通附件（日志、截图、客户资料）只有参与人能读。
 fn is_requirement_participant(requirement: &Requirement, actor: &User) -> bool {
     actor.can_plan()
         || requirement.owner_id == actor.id
         || requirement.designer_id.as_deref() == Some(actor.id.as_str())
-        || requirement.reviewer_ids.iter().any(|id| id == &actor.id)
+        || requirement.tester_id.as_deref() == Some(actor.id.as_str())
         || requirement
             .dev_tasks
             .iter()
@@ -4501,10 +4173,6 @@ fn is_requirement_participant(requirement: &Requirement, actor: &User) -> bool {
             .sessions
             .iter()
             .any(|session| session.created_by.as_deref() == Some(actor.id.as_str()))
-        || requirement
-            .reviews
-            .iter()
-            .any(|review| review.by == actor.id)
         || requirement.test_runs.iter().any(|run| run.by == actor.id)
 }
 
@@ -4551,8 +4219,8 @@ pub fn delete_artifact(snap: &mut Snapshot, actor: &User, id: &str) -> Result<St
         })
         .ok_or_else(|| ApiError::not_found("附件不存在"))?;
     check_not_creating(&snap.requirements[index], "删除附件")?;
-    // 被已提交的需求版本或设计版本引用的文件是历史快照的一部分，删掉会让评审、
-    // 开发回看版本时拿到 404。要换内容请上传新文件，旧的自然不再被最新版本引用。
+    // 被已提交的需求版本或设计版本引用的文件是历史快照的一部分，删掉会让开发
+    // 回看版本时拿到 404。要换内容请上传新文件，旧的自然不再被最新版本引用。
     let referenced = snap.requirements[index]
         .prototype_versions
         .iter()
@@ -4803,40 +4471,6 @@ mod tests {
     }
 
     #[test]
-    fn rejected_reviewer_cannot_be_removed() {
-        let mut snap = snapshot_with(STATUS_PENDING_REVIEW, &["S1-001"]);
-        // 会签人必须是真实的负责人账号，否则会先被用户存在性校验挡下。
-        snap.users = vec![
-            user("u-owner", &["product"]),
-            user("u-a", &["lead"]),
-            user("u-b", &["lead"]),
-        ];
-        snap.requirements[0].reviewer_ids = vec!["u-a".to_string(), "u-b".to_string()];
-        snap.requirements[0].versions.push(Version {
-            version: 1,
-            summary: "v1".to_string(),
-            at: "2026-01-01T00:00:00Z".to_string(),
-            by: "u-owner".to_string(),
-            document: None,
-        });
-        snap.requirements[0].reviews.push(Review {
-            id: "rv-1".to_string(),
-            version: 1,
-            decision: "rejected".to_string(),
-            comment: "不行".to_string(),
-            at: "2026-01-01T00:00:00Z".to_string(),
-            by: "u-b".to_string(),
-        });
-        // set_reviewers 本身要求负责人/管理员身份：这里模拟负责人改会签名单。
-        let owner = user("u-owner", &["lead"]);
-        let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
-        let error = set_reviewers(&mut snap, &owner, "S1-001", ids(&["u-a"]))
-            .expect_err("rejecting reviewer must not be removable this round");
-        assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
-        assert!(set_reviewers(&mut snap, &owner, "S1-001", ids(&["u-a", "u-b"])).is_ok());
-    }
-
-    #[test]
     fn set_scope_restores_in_progress_and_dev_done() {
         let mut snap = snapshot_with(STATUS_IN_PROGRESS, &["S1-001"]);
         snap.requirements[0].in_scope = true;
@@ -4852,10 +4486,10 @@ mod tests {
             note: String::new(),
             started_at: Some("2026-11-01T00:00:00Z".to_string()),
             finished_at: None,
+            claimed_at: None,
             estimate_days: None,
             planned_start_date: None,
             planned_end_date: None,
-            depends_on: Vec::new(),
             actual_days: None,
             blocked_reason: None,
         }];
@@ -4886,7 +4520,7 @@ mod tests {
 
     #[test]
     fn archive_session_prefers_requirement_session_and_iteration_blocks_pending() {
-        let mut snap = snapshot_with(STATUS_PENDING_REVIEW, &["S1-001"]);
+        let mut snap = snapshot_with(STATUS_PUBLISHED, &["S1-001"]);
         snap.iterations.push(Iteration {
             id: "iter-2".to_string(),
             project_id: snap.iterations[0].project_id.clone(),
@@ -4898,7 +4532,6 @@ mod tests {
             start_date: String::new(),
             end_date: String::new(),
             owner_id: None,
-            reviewer_ids: vec![],
             archived: false,
             closed_at: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
@@ -4996,7 +4629,6 @@ mod tests {
                 status: Some("done".to_string()),
                 start_date: None,
                 end_date: None,
-                reviewer_ids: None,
                 project_id: None,
             },
         )
@@ -5013,7 +4645,6 @@ mod tests {
                 status: Some("in_progress".to_string()),
                 start_date: None,
                 end_date: None,
-                reviewer_ids: None,
                 project_id: None,
             },
         )
@@ -5061,12 +4692,12 @@ mod tests {
         let lead = user("u-lead", &["lead"]);
         snap.users = vec![owner.clone(), designer.clone(), lead.clone()];
         // 非负责人连“存在”都不能知道：统一 404，而不是 403。
-        let error = claim_design(&mut snap, &designer, "S1-001").expect_err("draft must be hidden");
+        let error = claim_design(&mut snap, &designer, "S1-001", &WorkPlanInput::default()).expect_err("draft must be hidden");
         assert_eq!(error.status, axum::http::StatusCode::NOT_FOUND);
         // 提交之后（不再是草稿）同一个设计就能认领了：挡住它的确实是可见性，不是角色。
-        snap.requirements[0].status = STATUS_APPROVED.into();
+        snap.requirements[0].status = STATUS_PUBLISHED.into();
         snap.requirements[0].design_status = DESIGN_UNCLAIMED.into();
-        assert!(claim_design(&mut snap, &designer, "S1-001").is_ok());
+        assert!(claim_design(&mut snap, &designer, "S1-001", &WorkPlanInput::default()).is_ok());
         // 创建人和负责人仍然可以操作草稿。
         snap.requirements[0].status = STATUS_DRAFT.into();
         assert!(record_session(&mut snap, &owner, "S1-001", "requirement", "").is_ok());
@@ -5076,24 +4707,17 @@ mod tests {
     #[test]
     fn delete_is_blocked_once_others_have_worked_on_it() {
         let owner = user("u-1", &["product"]);
-        let mut fresh = snapshot_with(STATUS_PENDING_REVIEW, &["S1-001"]);
+        let mut fresh = snapshot_with(STATUS_PUBLISHED, &["S1-001"]);
         assert!(delete_requirement(&mut fresh, &owner, "S1-001").is_ok());
 
-        let mut reviewed = snapshot_with(STATUS_PENDING_REVIEW, &["S1-001"]);
-        reviewed.requirements[0].reviews.push(Review {
-            id: "r-1".into(),
-            version: 1,
-            decision: "approved".into(),
-            comment: String::new(),
-            at: "2026-01-01T00:00:00Z".into(),
-            by: "u-lead".into(),
-        });
+        let mut claimed = snapshot_with(STATUS_PUBLISHED, &["S1-001"]);
+        claimed.requirements[0].designer_id = Some("u-designer".into());
         let error =
-            delete_requirement(&mut reviewed, &owner, "S1-001").expect_err("reviewed work stays");
+            delete_requirement(&mut claimed, &owner, "S1-001").expect_err("claimed work stays");
         assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
 
-        let mut approved = snapshot_with(STATUS_APPROVED, &["S1-001"]);
-        assert!(delete_requirement(&mut approved, &owner, "S1-001").is_err());
+        let mut published = snapshot_with(STATUS_IN_PROGRESS, &["S1-001"]);
+        assert!(delete_requirement(&mut published, &owner, "S1-001").is_err());
     }
 
     #[test]
@@ -5107,68 +4731,9 @@ mod tests {
         assert_eq!(record.label, "需求会话");
         let designer = user("u-2", &["design"]);
         snap.users = vec![designer.clone()];
-        snap.requirements[0].status = STATUS_APPROVED.into();
+        snap.requirements[0].status = STATUS_PUBLISHED.into();
         let (_, record) = record_session(&mut snap, &designer, "S1-001", "design", "").unwrap();
         assert_eq!(record.label, session_type_label("design"));
-    }
-
-    #[test]
-    fn moving_mid_review_keeps_the_reviewers_who_already_voted() {
-        let mut snap = snapshot_with(STATUS_PENDING_REVIEW, &["S1-001"]);
-        snap.users = vec![
-            user("u-1", &["product"]),
-            user("u-a", &["lead"]),
-            user("u-b", &["lead"]),
-        ];
-        snap.requirements[0].reviewer_ids = vec!["u-a".into(), "u-b".into()];
-        snap.iterations.push(
-            serde_json::from_value(json!({
-                "id": "it-2", "code": "S2", "shortCode": "S2", "name": "迭代 2",
-                "reviewerIds": ["u-c"]
-            }))
-            .unwrap(),
-        );
-        let lead = user("u-lead", &["lead"]);
-        let moved = move_requirement(&mut snap, &lead, "S1-001", "S2").unwrap();
-        assert_eq!(
-            moved.reviewer_ids,
-            vec!["u-a".to_string(), "u-b".to_string()]
-        );
-    }
-
-    #[test]
-    fn reviewers_who_already_approved_are_not_reminded_again() {
-        let mut snap = snapshot_with(STATUS_PENDING_REVIEW, &["S1-001"]);
-        snap.users = vec![
-            user("u-1", &["product"]),
-            user("u-a", &["lead"]),
-            user("u-b", &["lead"]),
-            user("u-c", &["lead"]),
-        ];
-        snap.requirements[0].reviewer_ids = vec!["u-a".into(), "u-b".into(), "u-c".into()];
-        snap.requirements[0].versions.push(Version {
-            version: 1,
-            summary: "v1".into(),
-            at: "2026-01-01T00:00:00Z".into(),
-            by: "u-1".into(),
-            document: None,
-        });
-        let approve = || ReviewInput {
-            decision: "approve".into(),
-            comment: String::new(),
-        };
-        let a = user("u-a", &["lead"]);
-        let b = user("u-b", &["lead"]);
-        review_requirement(&mut snap, &a, "S1-001", approve()).unwrap();
-        snap.pending_notifications.clear();
-        review_requirement(&mut snap, &b, "S1-001", approve()).unwrap();
-        let reminded: Vec<&str> = snap
-            .pending_notifications
-            .iter()
-            .filter(|item| item.kind == "review_requested")
-            .map(|item| item.user_id.as_str())
-            .collect();
-        assert_eq!(reminded, vec!["u-c"]);
     }
 
     #[test]
@@ -5211,25 +4776,6 @@ mod tests {
     }
 
     #[test]
-    fn dev_assign_rejects_someone_who_does_not_own_the_platform() {
-        let (mut snap, _) = dev_ready(STATUS_APPROVED);
-        let lead = user("u-lead", &["lead"]);
-        let mut outsider = user("u-dev-b", &["dev"]);
-        outsider.platforms = vec!["ios".into()];
-        snap.users[3] = outsider.clone();
-        let input = || DevAssignInput {
-            platform_id: "web".into(),
-            assignee_id: "u-dev-b".into(),
-        };
-        let error =
-            dev_assign(&mut snap, &lead, "S1-001", input()).expect_err("wrong platform owner");
-        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
-        // 没有平台归属限制的开发可以指派。
-        snap.users[3] = user("u-dev-b", &["dev"]);
-        assert!(dev_assign(&mut snap, &lead, "S1-001", input()).is_ok());
-    }
-
-    #[test]
     fn reopening_dev_tells_the_owner_and_the_other_devs() {
         let (mut snap, _) = dev_ready(STATUS_DEV_DONE);
         let dev = user("u-dev-a", &["dev"]);
@@ -5252,7 +4798,7 @@ mod tests {
         task.started_at = Some("2026-01-01T00:00:00Z".into());
         task.finished_at = Some("2026-01-02T00:00:00Z".into());
         let qa = user("u-qa", &["qa"]);
-        claim_test(&mut snap, &qa, "S1-001").unwrap();
+        claim_test(&mut snap, &qa, "S1-001", &WorkPlanInput::default()).unwrap();
         let other_qa = user("u-qa-2", &["qa"]);
         snap.users.push(other_qa.clone());
         let error =
@@ -5389,94 +4935,6 @@ mod tests {
     }
 
     #[test]
-    fn schedule_records_per_platform_estimates() {
-        let mut snap = snapshot_with(STATUS_APPROVED, &["S1-001"]);
-        snap.requirements[0].in_scope = true;
-        snap.requirements[0].platform_ids = vec!["trade-server".into(), "web".into()];
-        let lead = user("u-lead", &["lead"]);
-        let saved = schedule_requirement(
-            &mut snap,
-            &lead,
-            "S1-001",
-            ScheduleInput {
-                start_date: Some("2026-11-27".into()),
-                end_date: Some("2026-12-01".into()),
-                estimates: vec![
-                    EstimateInput {
-                        platform_id: "trade-server".into(),
-                        days: 3.0,
-                        start_date: None,
-                        end_date: None,
-                        depends_on: Vec::new(),
-                    },
-                    EstimateInput {
-                        platform_id: "web".into(),
-                        days: 2.5,
-                        start_date: None,
-                        end_date: None,
-                        depends_on: Vec::new(),
-                    },
-                ],
-            },
-        )
-        .expect("lead can schedule with estimates");
-        assert_eq!(saved.status, STATUS_SCHEDULED);
-        let web = saved
-            .dev_tasks
-            .iter()
-            .find(|task| task.platform_id == "web")
-            .expect("web task exists");
-        assert_eq!(web.estimate_days, Some(2.5));
-        // 不认识的平台、非正数估时都要拒绝，且不能把已有估时改坏。
-        let error = schedule_requirement(
-            &mut snap,
-            &lead,
-            "S1-001",
-            ScheduleInput {
-                start_date: None,
-                end_date: None,
-                estimates: vec![EstimateInput {
-                    platform_id: "ios".into(),
-                    days: 1.0,
-                    start_date: None,
-                    end_date: None,
-                    depends_on: Vec::new(),
-                }],
-            },
-        )
-        .expect_err("unknown platform must be rejected");
-        assert_eq!(error.status, StatusCode::BAD_REQUEST);
-        let error = schedule_requirement(
-            &mut snap,
-            &lead,
-            "S1-001",
-            ScheduleInput {
-                start_date: None,
-                end_date: None,
-                estimates: vec![EstimateInput {
-                    platform_id: "web".into(),
-                    days: 0.0,
-                    start_date: None,
-                    end_date: None,
-                    depends_on: Vec::new(),
-                }],
-            },
-        )
-        .expect_err("zero estimate must be rejected");
-        assert_eq!(error.status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            snap.requirements[0]
-                .dev_tasks
-                .iter()
-                .find(|task| task.platform_id == "web")
-                .unwrap()
-                .estimate_days,
-            Some(2.5),
-            "被拒绝的排期不能改掉已有估时"
-        );
-    }
-
-    #[test]
     fn design_delivery_with_files_but_no_attachments_is_rejected() {
         let mut snap = snapshot_with_artifact("design", "u-1");
         snap.requirements[0].design_status = DESIGN_DESIGNING.into();
@@ -5500,7 +4958,7 @@ mod tests {
     #[test]
     fn reset_design_clears_claim_files_and_archives_sessions() {
         let mut snap = snapshot_with_artifact("design", "u-owner");
-        snap.requirements[0].status = STATUS_APPROVED.into();
+        snap.requirements[0].status = STATUS_PUBLISHED.into();
         snap.requirements[0].design_status = DESIGN_DESIGNING.into();
         snap.requirements[0].designer_id = Some("u-1".into());
         snap.requirements[0].sessions.push(
@@ -5537,7 +4995,7 @@ mod tests {
     #[test]
     fn delivered_design_cannot_be_reset() {
         let mut snap = snapshot_with_artifact("design", "u-owner");
-        snap.requirements[0].status = STATUS_APPROVED.into();
+        snap.requirements[0].status = STATUS_PUBLISHED.into();
         snap.requirements[0].design_status = DESIGN_DELIVERED.into();
         snap.requirements[0].designer_id = Some("u-1".into());
         let designer = user("u-1", &["design"]);
@@ -5549,7 +5007,7 @@ mod tests {
     #[test]
     fn only_holder_or_plan_can_reset_design() {
         let mut snap = snapshot_with_artifact("design", "u-owner");
-        snap.requirements[0].status = STATUS_APPROVED.into();
+        snap.requirements[0].status = STATUS_PUBLISHED.into();
         snap.requirements[0].design_status = DESIGN_DESIGNING.into();
         snap.requirements[0].designer_id = Some("u-1".into());
         let stranger = user("u-2", &["design"]);
@@ -5670,6 +5128,213 @@ mod tests {
         assert_eq!(events, 700);
     }
 
+    // ---- 认领驱动排期的回归测试 ----
+
+    /// 已发布的迭代：迭代 1/5 开始，产品、设计、两个开发、测试各一位。
+    fn claimable_snapshot() -> Snapshot {
+        let mut snap = snapshot_with(STATUS_DRAFT, &["S1-001"]);
+        snap.iterations[0].start_date = "2026-01-05".into();
+        snap.iterations[0].end_date = "2026-01-20".into();
+        snap.users = vec![
+            user("u-1", &["product"]),
+            user("u-design", &["design"]),
+            user("u-dev-a", &["dev"]),
+            user("u-dev-b", &["dev"]),
+            user("u-qa", &["qa"]),
+        ];
+        snap.groups = vec![serde_json::from_value(json!({
+            "id": "g", "name": "组", "order": 1, "active": true
+        }))
+        .unwrap()];
+        snap.platforms = vec![platform("web", "web"), platform("ios", "ios")];
+        snap.requirements[0].design_status = DESIGN_UNCLAIMED.into();
+        snap.requirements[0].in_scope = true;
+        snap
+    }
+
+    #[test]
+    fn publishing_needs_no_assignments_or_reviewers() {
+        let mut snap = claimable_snapshot();
+        let owner = user("u-1", &["product"]);
+        let published = submit_requirement(&mut snap, &owner, "S1-001", Some("首版"), vec![])
+            .expect("产品可以直接发布");
+        assert_eq!(published.status, STATUS_PUBLISHED);
+        assert!(published.published_at.is_some());
+        // 不预设端和人：平台为空、没有开发任务、设计和测试都没认领。
+        assert!(published.platform_ids.is_empty());
+        assert!(published.dev_tasks.is_empty());
+        assert!(published.designer_id.is_none());
+        assert!(published.tester_id.is_none());
+        assert_eq!(published.versions.len(), 1);
+    }
+
+    #[test]
+    fn dev_claim_adds_the_platform_and_writes_the_plan() {
+        let mut snap = claimable_snapshot();
+        snap.requirements[0].status = STATUS_PUBLISHED.into();
+        let dev = user("u-dev-a", &["dev"]);
+        let plan = WorkPlanInput {
+            estimate_days: Some(3.0),
+            ..WorkPlanInput::default()
+        };
+        let claimed = dev_claim(&mut snap, &dev, "S1-001", "web", &plan).expect("认领 web");
+        assert_eq!(claimed.platform_ids, vec!["web".to_string()]);
+        let task = claimed
+            .dev_tasks
+            .iter()
+            .find(|task| task.platform_id == "web")
+            .expect("web 任务被建出来");
+        assert_eq!(task.assignee_id.as_deref(), Some("u-dev-a"));
+        assert_eq!(task.estimate_days, Some(3.0));
+        // 从迭代开始日排起：3 人天 → 01-05 ~ 01-07。
+        assert_eq!(task.planned_start_date.as_deref(), Some("2026-01-05"));
+        assert_eq!(task.planned_end_date.as_deref(), Some("2026-01-07"));
+        assert_eq!(claimed.status, STATUS_PUBLISHED);
+    }
+
+    #[test]
+    fn test_can_be_claimed_before_dev_finishes() {
+        let mut snap = claimable_snapshot();
+        snap.requirements[0].status = STATUS_PUBLISHED.into();
+        let qa = user("u-qa", &["qa"]);
+        let plan = WorkPlanInput {
+            estimate_days: Some(2.0),
+            ..WorkPlanInput::default()
+        };
+        // 开发还没认领、更没完成，测试照样能认领。
+        let claimed = claim_test(&mut snap, &qa, "S1-001", &plan).expect("测试不必等开发");
+        assert_eq!(claimed.tester_id.as_deref(), Some("u-qa"));
+        assert_eq!(claimed.test_estimate_days, Some(2.0));
+        assert_eq!(claimed.test_planned_start_date.as_deref(), Some("2026-01-05"));
+        assert_eq!(claimed.test_planned_end_date.as_deref(), Some("2026-01-06"));
+    }
+
+    #[test]
+    fn end_date_derives_the_estimate_and_empty_estimate_stays_tbd() {
+        let mut snap = claimable_snapshot();
+        snap.requirements[0].status = STATUS_PUBLISHED.into();
+        let designer = user("u-design", &["design"]);
+        let claimed = claim_design(
+            &mut snap,
+            &designer,
+            "S1-001",
+            &WorkPlanInput {
+                end_date: Some("2026-01-08".into()),
+                ..WorkPlanInput::default()
+            },
+        )
+        .expect("按结束日期认领设计");
+        // 01-05 起算、到 01-08 结束 = 4 个日历日。
+        assert_eq!(claimed.design_estimate_days, Some(4.0));
+        assert_eq!(claimed.design_planned_end_date.as_deref(), Some("2026-01-08"));
+
+        // 清空工期 → 待定：不参与排期，但认领还在。
+        let cleared = update_work_plan(
+            &mut snap,
+            &designer,
+            "S1-001",
+            WorkPlanInput {
+                kind: Some("design".into()),
+                clear_estimate: true,
+                ..WorkPlanInput::default()
+            },
+        )
+        .expect("清空工期");
+        assert_eq!(cleared.design_estimate_days, None);
+        assert_eq!(cleared.design_planned_start_date, None);
+        assert_eq!(cleared.designer_id.as_deref(), Some("u-design"));
+    }
+
+    #[test]
+    fn same_person_serializes_across_requirements_and_people_run_in_parallel() {
+        let mut snap = claimable_snapshot();
+        snap.requirements.push(serde_json::from_value(json!({
+            "id": "req-1",
+            "code": "S1-002",
+            "title": "需求 1",
+            "iterationId": "it-1",
+            "status": STATUS_PUBLISHED,
+            "designStatus": "not_needed",
+            "inScope": true,
+            "ownerId": "u-1",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap());
+        snap.requirements[0].status = STATUS_PUBLISHED.into();
+        let dev = user("u-dev-a", &["dev"]);
+        let plan = WorkPlanInput {
+            estimate_days: Some(2.0),
+            ..WorkPlanInput::default()
+        };
+        // 同一个人认领两条需求的同一个端：第二条排在第一条后面。
+        dev_claim(&mut snap, &dev, "S1-001", "web", &plan).unwrap();
+        dev_claim(&mut snap, &dev, "S1-002", "web", &plan).unwrap();
+        let first = snap.requirements[0]
+            .dev_tasks
+            .iter()
+            .find(|task| task.platform_id == "web")
+            .unwrap()
+            .clone();
+        let second = snap.requirements[1]
+            .dev_tasks
+            .iter()
+            .find(|task| task.platform_id == "web")
+            .unwrap()
+            .clone();
+        assert_eq!(first.planned_start_date.as_deref(), Some("2026-01-05"));
+        assert_eq!(first.planned_end_date.as_deref(), Some("2026-01-06"));
+        assert_eq!(second.planned_start_date.as_deref(), Some("2026-01-07"));
+
+        // 另一个人认领另一个端：和上面并行，不排队。
+        let other = user("u-dev-b", &["dev"]);
+        let claimed = dev_claim(&mut snap, &other, "S1-002", "ios", &plan).unwrap();
+        let ios = claimed
+            .dev_tasks
+            .iter()
+            .find(|task| task.platform_id == "ios")
+            .unwrap();
+        assert_eq!(ios.planned_start_date.as_deref(), Some("2026-01-05"));
+    }
+
+    #[test]
+    fn moving_the_iteration_start_reshuffles_claims() {
+        let mut snap = claimable_snapshot();
+        snap.requirements[0].status = STATUS_PUBLISHED.into();
+        let dev = user("u-dev-a", &["dev"]);
+        dev_claim(
+            &mut snap,
+            &dev,
+            "S1-001",
+            "web",
+            &WorkPlanInput {
+                estimate_days: Some(2.0),
+                ..WorkPlanInput::default()
+            },
+        )
+        .unwrap();
+        let lead = user("u-lead", &["lead"]);
+        snap.users.push(lead.clone());
+        update_iteration(
+            &mut snap,
+            &lead,
+            "it-1",
+            IterationInput {
+                start_date: Some("2026-02-02".into()),
+                end_date: Some("2026-02-20".into()),
+                ..IterationInput::default()
+            },
+        )
+        .expect("改迭代开始日");
+        let task = snap.requirements[0]
+            .dev_tasks
+            .iter()
+            .find(|task| task.platform_id == "web")
+            .unwrap();
+        assert_eq!(task.planned_start_date.as_deref(), Some("2026-02-02"));
+        assert_eq!(task.planned_end_date.as_deref(), Some("2026-02-03"));
+    }
+
     fn platform(id: &str, name: &str) -> Platform {
         serde_json::from_value(json!({
             "id": id, "groupId": "g", "name": name, "shortName": name,
@@ -5678,64 +5343,4 @@ mod tests {
         .expect("fixture platform")
     }
 
-    #[test]
-    fn submit_can_narrow_scope_before_dev_starts() {
-        let mut snap = snapshot_with(STATUS_DRAFT, &["S1-001"]);
-        snap.users = vec![user("u-1", &["product"]), user("u-lead", &["lead"])];
-        snap.platforms = vec![
-            platform("web", "Web"),
-            platform("trade-server", "交易服务端"),
-        ];
-        snap.requirements[0].platform_ids = vec!["web".into(), "trade-server".into()];
-        snap.requirements[0].design_status = DESIGN_UNCLAIMED.into();
-        let product = user("u-1", &["product"]);
-        let submitted = submit_requirement(
-            &mut snap,
-            &product,
-            "S1-001",
-            Some("去掉交易服务端，不做设计"),
-            Vec::new(),
-            Some(vec!["web".into()]),
-            Some(true),
-            SubmitAssignments::default(),
-        )
-        .unwrap();
-        assert_eq!(submitted.platform_ids, vec!["web".to_string()]);
-        assert_eq!(submitted.design_status, DESIGN_NONE);
-        assert_eq!(submitted.status, STATUS_PENDING_REVIEW);
-    }
-
-    #[test]
-    fn submit_rejects_scope_change_after_dev_assigned() {
-        let mut snap = snapshot_with(STATUS_PENDING_REVIEW, &["S1-001"]);
-        snap.users = vec![
-            user("u-1", &["product"]),
-            user("u-lead", &["lead"]),
-            user("u-dev", &["dev"]),
-        ];
-        snap.platforms = vec![
-            platform("web", "Web"),
-            platform("trade-server", "交易服务端"),
-        ];
-        snap.requirements[0].platform_ids = vec!["web".into(), "trade-server".into()];
-        snap.requirements[0].ensure_dev_tasks();
-        snap.requirements[0]
-            .dev_task_mut("trade-server")
-            .unwrap()
-            .assignee_id = Some("u-dev".into());
-        let product = user("u-1", &["product"]);
-        let error = submit_requirement(
-            &mut snap,
-            &product,
-            "S1-001",
-            None,
-            Vec::new(),
-            Some(vec!["web".into()]),
-            None,
-            SubmitAssignments::default(),
-        )
-        .unwrap_err();
-        assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
-        assert!(error.message.contains("涉及端"));
-    }
 }

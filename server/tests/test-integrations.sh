@@ -69,9 +69,10 @@ wait_http "$MOCK/__requests" && ok "mock 已启动"
 wait_http "$BASE/health" && ok "临时服务端已启动" || { cat "$TMP_DIR/server.log"; exit 1; }
 
 TA="$(login admin)"
-TZ="$(login zhangsan)"
 TL="$(login lisi)"
 TD="$(login zhaoliu)"
+TW="$(login wangwu)"
+TQ="$(login qianqi)"
 check "测试账号已登录" "$([ -n "$TA" ] && echo yes)" "yes"
 
 echo "== 钉钉组织同步 =="
@@ -84,6 +85,7 @@ check "钉钉成员落库" "$([ -n "$SYNCED" ] && echo yes)" "yes"
 expect 200 -X POST "$BASE/admin/users/$SYNCED" -H "$(auth "$TA")" \
   -H 'content-type: application/json' -d '{"roles":["lead"]}'
 check "同步成员可分配负责人角色" "$(jq -r '.user.roles[0]' "$BODY_FILE")" "lead"
+# 同步进来的开发 / 设计默认就是认领角色，发布时会收到"可认领"提醒。
 
 echo "== 创建需求并触发钉钉工作通知 =="
 expect 201 -X POST "$BASE/requirements" -H "$(auth "$TL")" \
@@ -96,30 +98,32 @@ expect 200 -X POST "$BASE/requirements/$RID/bind" -H "$(auth "$TL")" \
   -H 'content-type: application/json' -d "{\"sessionRecordId\":\"$SID\"}"
 expect 200 -X POST "$BASE/requirements/$RID/submit" -H "$(auth "$TL")" \
   -H 'content-type: application/json' -d '{"summary":"集成测试提交"}'
-expect 200 -X POST "$BASE/requirements/$RID/reviewers" -H "$(auth "$TZ")" \
-  -H 'content-type: application/json' -d "{\"userIds\":[\"$SYNCED\",\"zhangsan\"]}"
+check "提交即发布" "$(jq -r .requirement.status "$BODY_FILE")" "published"
+check "发布后纳入本期" "$(jq -r .requirement.inScope "$BODY_FILE")" "true"
+check "发布时不预设开发任务" "$(jq -r '.requirement.devTasks | length' "$BODY_FILE")" "0"
 sleep 1
-NOTICE_COUNT="$(curl -s "$MOCK/__requests" | jq '[.[] | select(.path=="/topapi/message/corpconversation/asyncsend_v2")] | length')"
-check "钉钉工作通知已发送" "$NOTICE_COUNT" "1"
-NOTICE_USER="$(curl -s "$MOCK/__requests" | jq -r '[.[] | select(.path=="/topapi/message/corpconversation/asyncsend_v2")][0].body.userid_list')"
-check "工作通知发给钉钉 userid" "$NOTICE_USER" "mock-lead-1"
+# 发布后通知能认领的人：同步进来的钉钉设计 / 开发各一条，负责人不在认领角色里。
+NOTICE_USERS="$(curl -s "$MOCK/__requests" | jq -r '[.[] | select(.path=="/topapi/message/corpconversation/asyncsend_v2") | .body.userid_list] | sort | join(",")')"
+check "钉钉工作通知发给设计与开发" "$NOTICE_USERS" "mock-design-1,mock-dev-1"
+NOTICE_TITLE="$(curl -s "$MOCK/__requests" | jq -r '[.[] | select(.path=="/topapi/message/corpconversation/asyncsend_v2")][0].body.msg.markdown.title')"
+check "通知文案提示可认领" "$NOTICE_TITLE" "$(jq -r .requirement.code "$BODY_FILE") 已发布，可认领"
 
-echo "== 会签与排期 =="
-TS="$(login "$SYNCED")"
-expect 200 -X POST "$BASE/requirements/$RID/review" -H "$(auth "$TS")" \
-  -H 'content-type: application/json' -d '{"decision":"approve","comment":"钉钉会签通过"}'
-expect 200 -X POST "$BASE/requirements/$RID/review" -H "$(auth "$TZ")" \
-  -H 'content-type: application/json' -d '{"decision":"approve","comment":"第二位通过"}'
-check "全部会签通过" "$(jq -r .requirement.status "$BODY_FILE")" "approved"
-check "通过后纳入本期" "$(jq -r .requirement.inScope "$BODY_FILE")" "true"
-expect 200 -X POST "$BASE/requirements/$RID/schedule" -H "$(auth "$TZ")" \
-  -H 'content-type: application/json' -d '{"startDate":"2026-11-24","endDate":"2026-11-28"}'
+echo "== 各端自己认领 =="
+expect 200 -X POST "$BASE/requirements/$RID/design-claim" -H "$(auth "$TW")" \
+  -H 'content-type: application/json' -d '{"estimateDays":2}'
+check "设计认领" "$(jq -r .requirement.designerId "$BODY_FILE")" "wangwu"
+check "设计工期写入" "$(jq -r .requirement.designEstimateDays "$BODY_FILE")" "2"
+expect 200 -X POST "$BASE/requirements/$RID/dev-claim" -H "$(auth "$TD")" \
+  -H 'content-type: application/json' -d '{"platformId":"trade-server","estimateDays":3}'
+check "认领后该端才进入范围" "$(jq -r '.requirement.platformIds | index("trade-server") != null' "$BODY_FILE")" "true"
+check "开发认领记到平台任务" "$(jq -r '.requirement.devTasks[] | select(.platformId=="trade-server") | .assigneeId' "$BODY_FILE")" "zhaoliu"
+expect 200 -X POST "$BASE/requirements/$RID/test-claim" -H "$(auth "$TQ")" \
+  -H 'content-type: application/json' -d '{"estimateDays":2}'
+check "开发未完成也能先认领测试" "$(jq -r .requirement.testerId "$BODY_FILE")" "qianqi"
 
 echo "== GitLab 分支 / MR / 流水线 =="
 expect 200 -X POST "$BASE/platforms/trade-server" -H "$(auth "$TA")" \
   -H 'content-type: application/json' -d '{"name":"交易服务端","shortName":"交易","groupId":"server","gitlabProjectId":"123"}'
-expect 200 -X POST "$BASE/requirements/$RID/dev-assign" -H "$(auth "$TZ")" \
-  -H 'content-type: application/json' -d '{"platformId":"trade-server","assigneeId":"zhaoliu"}'
 expect 200 -X POST "$BASE/requirements/$RID/dev-start" -H "$(auth "$TD")" \
   -H 'content-type: application/json' -d '{"platformId":"trade-server"}'
 BRANCH="$(jq -r '.requirement.devTasks[] | select(.platformId=="trade-server") | .branch' "$BODY_FILE")"

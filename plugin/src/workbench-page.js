@@ -199,16 +199,22 @@
         if (input instanceof HTMLElement) input.focus()
       }, [dockSessionId, dockJoined])
 
-      // 加入需求：先认领设计 / 某个端，再准备好本人会话，最后把焦点交给右侧会话坞。
+      // 加入需求：先认领设计 / 某个端 / 测试（可同时填工期），再准备好本人会话，
+      // 最后把焦点交给右侧会话坞。
       const joinRequirement = useCallback(async (requirement, target) => {
         const type = target.kind === 'design' ? 'design' : target.kind === 'test' ? 'test' : 'dev'
+        // 工期三选一：clearEstimate / estimateDays / endDate；都没传就是「待定」。
+        const plan = {}
+        if (target.clearEstimate === true) plan.clearEstimate = true
+        else if (target.estimateDays !== undefined && target.estimateDays !== null) plan.estimateDays = target.estimateDays
+        else if (typeof target.endDate === 'string' && target.endDate !== '') plan.endDate = target.endDate
         const claimed = target.kind === 'design'
-          ? await api(`requirements/${encodeURIComponent(requirement.id)}/design-claim`, { method: 'POST', body: '{}' })
+          ? await api(`requirements/${encodeURIComponent(requirement.id)}/design-claim`, { method: 'POST', body: JSON.stringify(plan) })
           : target.kind === 'test'
-            ? await api(`requirements/${encodeURIComponent(requirement.id)}/test-claim`, { method: 'POST', body: '{}' })
+            ? await api(`requirements/${encodeURIComponent(requirement.id)}/test-claim`, { method: 'POST', body: JSON.stringify(plan) })
             : await api(`requirements/${encodeURIComponent(requirement.id)}/dev-claim`, {
                 method: 'POST',
-                body: JSON.stringify({ platformId: target.platformId }),
+                body: JSON.stringify({ platformId: target.platformId, ...plan }),
               })
         const updated = claimed.requirement ?? requirement
         // 之前已经有一场本人同类型会话就直接复用，没有才新开一场。
@@ -557,7 +563,7 @@
       const projectIterationCount = (projectId) => (state.iterations ?? [])
         .filter(iteration => iteration.projectId === projectId && iteration.archived !== true).length
       // 新建迭代是负责人/管理员的动作；新建需求是产品/管理员的动作。
-      // 负责人只做评审、排期、指派和封板，不再显示「新建需求」。
+      // 负责人只做范围调整、改工期和封板，不再显示「新建需求」。
       const roles = state.currentUser.roles ?? []
       const canCreateIteration = roles.includes('lead') || roles.includes('admin')
       const canCreateRequirement = roles.includes('product') || roles.includes('admin')
@@ -626,6 +632,7 @@
             onOpenDesignCanvas: openDesignCanvas,
             onJoinRequirement: joinRequirement,
             onResetDesign: resetDesign,
+            onReload: workbench.reload,
             prototypeVersionFocus,
             onPrototypeVersionFocusDone: () => setPrototypeVersionFocus(null),
           })

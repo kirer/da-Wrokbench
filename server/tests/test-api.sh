@@ -85,7 +85,7 @@ T_DESIGN="$(login wangwu)"
 check_eq "${T_LISI:+set}" "set" "产品、负责人、管理员、开发、测试、设计均已登录"
 
 echo "== 基线迭代 =="
-# 用例假定单人评审；先切回 S11，避免上一次运行把当前迭代留在多人会签的 S12/S99。
+# 先切回 S11，避免上一次运行把当前迭代留在 S12/S99。
 expect 200 -X POST "$BASE/iterations/iteration-2026-s11/select" -H "$(auth "$T_LISI")"
 ok "当前迭代切回 S11"
 
@@ -138,28 +138,54 @@ expect 200 -X POST "$BASE/requirements/$REQ_ID/sessions/$SESSION_RECORD/restore"
   -H "$(auth "$T_LISI")" -H 'content-type: application/json' -d '{}'
 check_eq "$(jq -r --arg sid "$SESSION_RECORD" '.requirement.sessions[] | select(.id==$sid) | .archived' "$BODY_FILE")" "false" "会话可恢复"
 
-echo "== 提交与评审权限 =="
+echo "== 提交即发布 =="
 expect 200 -X POST "$BASE/requirements/$REQ_ID/submit" -H "$(auth "$T_LISI")" \
   -H 'content-type: application/json' -d '{"summary":"验证提交"}'
-check_eq "$(jq -r .requirement.status "$BODY_FILE")" "pending_review" "提交后进入待评审"
+check_eq "$(jq -r .requirement.status "$BODY_FILE")" "published" "提交后直接发布"
+check_json '.requirement.publishedAt != null' "记录发布时间"
+check_eq "$(jq -r '.requirement.platformIds | length' "$BODY_FILE")" "0" "发布时不预设端"
+check_eq "$(jq -r '.requirement.devTasks | length' "$BODY_FILE")" "0" "发布时不预设开发任务"
+check_eq "$(jq -r .requirement.designerId "$BODY_FILE")" "null" "发布时不预设设计"
+check_eq "$(jq -r .requirement.testerId "$BODY_FILE")" "null" "发布时不预设测试"
 
-expect 403 -X POST "$BASE/requirements/$REQ_ID/review" -H "$(auth "$T_LISI")" \
-  -H 'content-type: application/json' -d '{"decision":"approve"}'
-ok "产品不能评审"
+echo "== 各端自己认领 =="
+expect 200 -X POST "$BASE/requirements/$REQ_ID/design-claim" -H "$(auth "$T_DESIGN")" \
+  -H 'content-type: application/json' -d '{"estimateDays":2}'
+check_eq "$(jq -r .requirement.designerId "$BODY_FILE")" "wangwu" "设计认领"
+check_eq "$(jq -r .requirement.designEstimateDays "$BODY_FILE")" "2" "设计工期写入"
+check_json '.requirement.designPlannedStartDate != null' "设计按迭代开始日自动排期"
 
-expect 200 -X POST "$BASE/requirements/$REQ_ID/review" -H "$(auth "$T_ZS")" \
-  -H 'content-type: application/json' -d '{"decision":"approve","comment":"API 验证通过"}'
-check_eq "$(jq -r .requirement.status "$BODY_FILE")" "approved" "负责人评审通过"
-check_eq "$(jq -r .requirement.inScope "$BODY_FILE")" "true" "通过后纳入本期"
+expect 200 -X POST "$BASE/requirements/$REQ_ID/dev-claim" -H "$(auth "$T_DEV")" \
+  -H 'content-type: application/json' -d '{"platformId":"trade-server","estimateDays":3}'
+check_eq "$(jq -r '.requirement.platformIds | index("trade-server") != null' "$BODY_FILE")" "true" "认领后该端才进入范围"
+check_eq "$(jq -r '.requirement.devTasks[] | select(.platformId=="trade-server") | .assigneeId' "$BODY_FILE")" "zhaoliu" "开发认领记到平台任务"
+check_eq "$(jq -r '.requirement.devTasks[] | select(.platformId=="trade-server") | .estimateDays' "$BODY_FILE")" "3" "开发工期写入"
+check_json '[.requirement.devTasks[] | select(.platformId=="trade-server") | .plannedStartDate][0] != null' "开发按迭代开始日自动排期"
 
-echo "== 排期与范围 =="
-expect 200 -X POST "$BASE/requirements/$REQ_ID/schedule" -H "$(auth "$T_ZS")" \
-  -H 'content-type: application/json' -d '{"startDate":"2026-11-24","endDate":"2026-11-28"}'
-check_eq "$(jq -r .requirement.status "$BODY_FILE")" "scheduled" "排期后进入已排期"
+expect 200 -X POST "$BASE/requirements/$REQ_ID/test-claim" -H "$(auth "$T_QA")" \
+  -H 'content-type: application/json' -d '{"estimateDays":2}'
+check_eq "$(jq -r .requirement.testerId "$BODY_FILE")" "qianqi" "开发未完成也能先认领测试"
+check_json '.requirement.testPlannedStartDate != null' "测试按迭代开始日自动排期"
 
-expect 403 -X POST "$BASE/requirements/$REQ_ID/schedule" -H "$(auth "$T_DEV")" \
-  -H 'content-type: application/json' -d '{"startDate":"2026-11-25"}'
-ok "开发不能排期"
+# 排期从迭代开始日按人串行排下来，开工日不一定是迭代第一天；按实际开工日 +2 天反推 3 人天。
+DEV_START="$(jq -r '.requirement.devTasks[] | select(.platformId=="trade-server") | .plannedStartDate' "$BODY_FILE")"
+DEV_END="$(date -d "$DEV_START +2 day" +%F)"
+expect 200 -X POST "$BASE/requirements/$REQ_ID/work-plan" -H "$(auth "$T_DEV")" \
+  -H 'content-type: application/json' -d "{\"kind\":\"dev\",\"platformId\":\"trade-server\",\"endDate\":\"$DEV_END\"}"
+check_eq "$(jq -r '.requirement.devTasks[] | select(.platformId=="trade-server") | .estimateDays' "$BODY_FILE")" "3" "按结束日期反推工期"
+
+expect 200 -X POST "$BASE/requirements/$REQ_ID/work-plan" -H "$(auth "$T_DEV")" \
+  -H 'content-type: application/json' -d '{"kind":"dev","platformId":"trade-server","clearEstimate":true}'
+check_eq "$(jq -r '.requirement.devTasks[] | select(.platformId=="trade-server") | .estimateDays' "$BODY_FILE")" "null" "清空工期为待定"
+check_eq "$(jq -r '.requirement.devTasks[] | select(.platformId=="trade-server") | .assigneeId' "$BODY_FILE")" "zhaoliu" "待定不影响认领"
+
+expect 200 -X POST "$BASE/requirements/$REQ_ID/work-plan" -H "$(auth "$T_DEV")" \
+  -H 'content-type: application/json' -d '{"kind":"dev","platformId":"trade-server","estimateDays":3}'
+
+echo "== 范围调整 =="
+expect 403 -X POST "$BASE/requirements/$REQ_ID/scope" -H "$(auth "$T_DEV")" \
+  -H 'content-type: application/json' -d '{"inScope":false,"reason":"越权"}'
+ok "开发不能调整范围"
 
 expect 200 -X POST "$BASE/requirements/$REQ_ID/scope" -H "$(auth "$T_ZS")" \
   -H 'content-type: application/json' -d '{"inScope":false,"reason":"API 验证暂缓"}'
@@ -167,26 +193,19 @@ check_eq "$(jq -r .requirement.status "$BODY_FILE")" "backlog" "移出范围进�
 
 expect 200 -X POST "$BASE/requirements/$REQ_ID/scope" -H "$(auth "$T_ZS")" \
   -H 'content-type: application/json' -d '{"inScope":true,"reason":"API 验证恢复"}'
-check_eq "$(jq -r .requirement.status "$BODY_FILE")" "scheduled" "纳入范围回到已排期"
+check_eq "$(jq -r .requirement.status "$BODY_FILE")" "published" "纳入范围回到已发布"
 
 echo "== 开发与晚到设计 =="
-expect 200 -X POST "$BASE/requirements/$REQ_ID/dev-assign" -H "$(auth "$T_ZS")" \
-  -H 'content-type: application/json' -d '{"platformId":"trade-server","assigneeId":"zhaoliu"}'
-ok "负责人指派交易服务端开发"
-
 expect 200 -X POST "$BASE/requirements/$REQ_ID/dev-start" -H "$(auth "$T_DEV")" \
   -H 'content-type: application/json' -d '{"platformId":"trade-server"}'
 check_eq "$(jq -r .requirement.status "$BODY_FILE")" "in_progress" "开发开始，需求进入开发中"
-
-expect 200 -X POST "$BASE/requirements/$REQ_ID/design-claim" -H "$(auth "$T_DESIGN")"
-ok "设计认领"
 
 expect 200 -X POST "$BASE/requirements/$REQ_ID/design-deliver" -H "$(auth "$T_DESIGN")" \
   -H 'content-type: application/json' -d '{"summary":"开发开始后交付的设计"}'
 check_json '.requirement.designUpdatedAt != null' "开发开始后交付设计，标记设计已更新"
 
-expect 200 -X POST "$BASE/requirements/$REQ_ID/dev-assign" -H "$(auth "$T_ZS")" \
-  -H 'content-type: application/json' -d '{"platformId":"web","assigneeId":"sunba"}'
+expect 200 -X POST "$BASE/requirements/$REQ_ID/dev-claim" -H "$(auth "$T_SUNBA")" \
+  -H 'content-type: application/json' -d '{"platformId":"web","estimateDays":2}'
 expect 200 -X POST "$BASE/requirements/$REQ_ID/dev-start" -H "$(auth "$T_SUNBA")" \
   -H 'content-type: application/json' -d '{"platformId":"web"}'
 expect 200 -X POST "$BASE/requirements/$REQ_ID/dev-finish" -H "$(auth "$T_SUNBA")" \
@@ -226,31 +245,31 @@ expect 200 -X POST "$BASE/requirements/$REQ_ID/release" -H "$(auth "$T_ZS")" \
 check_eq "$(jq -r .requirement.status "$BODY_FILE")" "released" "冻结后发布"
 check_eq "$(jq -r .requirement.release.version "$BODY_FILE")" "v9.9.9" "发布版本已记录"
 
-echo "== 会签 =="
+echo "== 再次发布生成新版本 =="
 expect 200 -X POST "$BASE/iterations/iteration-2026-s12/select" -H "$(auth "$T_LISI")"
 expect 201 -X POST "$BASE/requirements" -H "$(auth "$T_LISI")" \
-  -H 'content-type: application/json' -d '{"title":"API 会签验证"}'
+  -H 'content-type: application/json' -d '{"title":"API 再发布验证"}'
 REQ2_ID="$(jq -r .requirement.id "$BODY_FILE")"
 expect 200 -X POST "$BASE/requirements/$REQ2_ID/sessions" -H "$(auth "$T_LISI")" \
-  -H 'content-type: application/json' -d '{"type":"requirement","label":"会签需求会话"}'
+  -H 'content-type: application/json' -d '{"type":"requirement","label":"再发布需求会话"}'
 SESSION2="$(jq -r .session.id "$BODY_FILE")"
 expect 200 -X POST "$BASE/requirements/$REQ2_ID/bind" -H "$(auth "$T_LISI")" \
   -H 'content-type: application/json' -d "{\"sessionRecordId\":\"$SESSION2\"}"
 expect 200 -X POST "$BASE/requirements/$REQ2_ID/submit" -H "$(auth "$T_LISI")" \
-  -H 'content-type: application/json' -d '{"summary":"会签验证"}'
-check_eq "$(jq -r '.requirement.reviewerIds | length' "$BODY_FILE")" "2" "S12 需求默认两个会签人"
+  -H 'content-type: application/json' -d '{"summary":"首版"}'
+check_eq "$(jq -r .requirement.status "$BODY_FILE")" "published" "发布不需要评审人"
 
-expect 200 -X POST "$BASE/requirements/$REQ2_ID/review" -H "$(auth "$T_ZS")" \
-  -H 'content-type: application/json' -d '{"decision":"approve","comment":"第一位通过"}'
-check_eq "$(jq -r .requirement.status "$BODY_FILE")" "pending_review" "单人通过仍待评审"
-
-expect 200 -X POST "$BASE/requirements/$REQ2_ID/review" -H "$(auth "$T_ADMIN")" \
-  -H 'content-type: application/json' -d '{"decision":"approve","comment":"第二位通过"}'
-check_eq "$(jq -r .requirement.status "$BODY_FILE")" "approved" "全部会签通过后已通过"
+expect 200 -X POST "$BASE/requirements/$REQ2_ID/dev-claim" -H "$(auth "$T_DEV")" \
+  -H 'content-type: application/json' -d '{"platformId":"trade-server","estimateDays":2}'
+expect 200 -X POST "$BASE/requirements/$REQ2_ID/submit" -H "$(auth "$T_LISI")" \
+  -H 'content-type: application/json' -d '{"summary":"变更版"}'
+check_eq "$(jq -r '.requirement.versions | length' "$BODY_FILE")" "2" "已发布再提交生成新版本"
+check_eq "$(jq -r '.requirement.devTasks | length' "$BODY_FILE")" "1" "再发布保留已有认领"
 
 echo "== 技能管理 =="
 expect 200 "$BASE/skills" -H "$(auth "$T_LISI")"
-check_json '.skills | length >= 16' "技能列表可读取"
+# 14 个内置全局技能；种子里的个人技能属于负责人，产品看不到。
+check_json '.skills | length >= 14' "技能列表可读取"
 SKILL_NAME="api-verify-skill-$(date +%s)-$$"
 expect 201 -X POST "$BASE/skills" -H "$(auth "$T_LISI")" \
   -H 'content-type: application/json' \

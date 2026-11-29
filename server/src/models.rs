@@ -9,6 +9,8 @@ pub const STATUS_CHANGES_REQUESTED: &str = "changes_requested";
 pub const STATUS_APPROVED: &str = "approved";
 pub const STATUS_SCHEDULED: &str = "scheduled";
 pub const STATUS_BACKLOG: &str = "backlog";
+/// 已发布：产品提交后直接进入该状态，团队各角色自行认领。
+pub const STATUS_PUBLISHED: &str = "published";
 pub const STATUS_IN_PROGRESS: &str = "in_progress";
 pub const STATUS_DEV_DONE: &str = "dev_done";
 pub const STATUS_TESTING: &str = "testing";
@@ -224,8 +226,6 @@ pub struct Iteration {
     #[serde(default)]
     pub owner_id: Option<String>,
     #[serde(default)]
-    pub reviewer_ids: Vec<String>,
-    #[serde(default)]
     pub archived: bool,
     #[serde(default)]
     pub closed_at: Option<String>,
@@ -330,19 +330,6 @@ pub struct ArtifactContent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Review {
-    pub id: String,
-    pub version: u32,
-    /// approved | rejected
-    pub decision: String,
-    #[serde(default)]
-    pub comment: String,
-    pub at: String,
-    pub by: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ScopeChange {
     pub at: String,
     pub by: String,
@@ -380,7 +367,10 @@ pub struct DevTask {
     pub started_at: Option<String>,
     #[serde(default)]
     pub finished_at: Option<String>,
-    /// 排期时按端填的估时（人天）；None = 没估。
+    /// 认领时间，用于同一人跨需求串行排序；started_at 是实际开工，不等于认领。
+    #[serde(default)]
+    pub claimed_at: Option<String>,
+    /// 认领时填的预计工期（人天）；None = 待定，不参与自动排期。
     #[serde(default)]
     pub estimate_days: Option<f64>,
     /// 按端排期窗口（YYYY-MM-DD）；支持各端独立排期与联调先后。
@@ -388,9 +378,6 @@ pub struct DevTask {
     pub planned_start_date: Option<String>,
     #[serde(default)]
     pub planned_end_date: Option<String>,
-    /// 本端依赖的其他端（platform_id）：被依赖端未完成时用于提示联调顺序。
-    #[serde(default)]
-    pub depends_on: Vec<String>,
     /// 实际投入人天（完成开发时按起止时间推算或手工填写），用于估时偏差复盘。
     #[serde(default)]
     pub actual_days: Option<f64>,
@@ -457,10 +444,6 @@ pub struct Requirement {
     #[serde(default)]
     pub design_versions: Vec<DesignVersion>,
     #[serde(default)]
-    pub reviews: Vec<Review>,
-    #[serde(default)]
-    pub reviewer_ids: Vec<String>,
-    #[serde(default)]
     pub scope_changes: Vec<ScopeChange>,
     #[serde(default)]
     pub sessions: Vec<SessionRecord>,
@@ -470,10 +453,27 @@ pub struct Requirement {
     pub planned_start_date: Option<String>,
     #[serde(default)]
     pub planned_end_date: Option<String>,
+    /// 首次发布/重新发布时间；评审取消后由产品提交直接写入。
     #[serde(default)]
-    pub scheduled_at: Option<String>,
+    pub published_at: Option<String>,
+    /// 设计认领与工期（人天）；None = 待定，不参与自动排期。
     #[serde(default)]
-    pub scheduled_by: Option<String>,
+    pub design_claimed_at: Option<String>,
+    #[serde(default)]
+    pub design_estimate_days: Option<f64>,
+    #[serde(default)]
+    pub design_planned_start_date: Option<String>,
+    #[serde(default)]
+    pub design_planned_end_date: Option<String>,
+    /// 测试认领与工期（人天）。
+    #[serde(default)]
+    pub test_claimed_at: Option<String>,
+    #[serde(default)]
+    pub test_estimate_days: Option<f64>,
+    #[serde(default)]
+    pub test_planned_start_date: Option<String>,
+    #[serde(default)]
+    pub test_planned_end_date: Option<String>,
     #[serde(default)]
     pub design_delivered_at: Option<String>,
     #[serde(default)]
@@ -524,10 +524,10 @@ impl Requirement {
                     status: DEV_UNASSIGNED.to_string(),
                     started_at: None,
                     finished_at: None,
+                    claimed_at: None,
                     estimate_days: None,
                     planned_start_date: None,
                     planned_end_date: None,
-                    depends_on: Vec::new(),
                     actual_days: None,
                     blocked_reason: None,
                     branch: None,

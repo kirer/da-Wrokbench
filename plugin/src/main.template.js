@@ -165,13 +165,14 @@ window.__ModuleLoader__.load({
       approved: { label: '已通过', tone: 'success', glyph: '✓' },
       scheduled: { label: '已排期', tone: 'business', glyph: '◐' },
       backlog: { label: '已暂缓', tone: 'idle', glyph: '○' },
+      published: { label: '已发布', tone: 'business', glyph: '◆' },
       in_progress: { label: '开发中', tone: 'business', glyph: '◐' },
       dev_done: { label: '待测试', tone: 'business', glyph: '◇' },
       testing: { label: '测试中', tone: 'business', glyph: '◑' },
       test_failed: { label: '测试不通过', tone: 'error', glyph: '!' },
       test_passed: { label: '测试通过', tone: 'success', glyph: '✓' },
       frozen: { label: '已冻结', tone: 'warn', glyph: '❄' },
-      released: { label: '已发布', tone: 'success', glyph: '▲' },
+      released: { label: '已上线', tone: 'success', glyph: '▲' },
       done: { label: '已完成', tone: 'success', glyph: '✓' },
       cancelled: { label: '已取消', tone: 'idle', glyph: '⊘' },
     }
@@ -362,7 +363,7 @@ window.__ModuleLoader__.load({
       return own.find(session => session.type === preferred) ?? own[0]
     }
 
-    // 卡片墙上有没有「我」：负责人、设计、会签、开发、测试都算；会话记录不算卡片，
+    // 卡片墙上有没有「我」：产品、设计、已认领的开发端、测试都算；会话记录不算卡片，
     // 否则以前自动开过会话的人会看不到「加入需求」的入口。
     function requirementHasCard(requirement, user) {
       if (requirement === null || !user) return false
@@ -370,17 +371,14 @@ window.__ModuleLoader__.load({
       return requirement.ownerId === uid
         || requirement.designerId === uid
         || requirement.testerId === uid
-        || (requirement.reviewerIds ?? []).includes(uid)
-        || (requirement.reviews ?? []).some(review => review.by === uid)
         || (requirement.devTasks ?? []).some(task => task.assigneeId === uid)
         || (requirement.testRuns ?? []).some(run => run.by === uid)
     }
 
     // 已经在这条需求上有位置：有卡片，或者本人名下已有会话。
-    // 测试没有认领这一步：QA 进来就准备测试会话，测试卡随第一轮测试出现。
+    // 测试不再默认算加入：QA 认领后才有测试卡，认领前走认领入口。
     function requirementJoined(requirement, user) {
       if (requirement === null || !user) return false
-      if (sessionTypeForRole(user) === 'test') return true
       return requirementHasCard(requirement, user)
         || (requirement.sessions ?? []).some(session => session.archived !== true && session.createdBy === user.id)
     }

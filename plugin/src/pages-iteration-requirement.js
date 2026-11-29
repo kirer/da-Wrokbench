@@ -2,6 +2,14 @@
       return (state?.requirements ?? []).filter(item => item.iterationId === iterationId)
     }
 
+    // 「无人认领」= 已发布、还在本期、设计/开发/测试都还没人接。
+    function requirementUnclaimed(requirement) {
+      if (requirement.status !== 'published' || requirement.inScope === false) return false
+      return !requirement.designerId
+        && (requirement.devTasks ?? []).length === 0
+        && !requirement.testerId
+    }
+
     function requirementWeight(status) {
       switch (status) {
         case 'released':
@@ -11,8 +19,7 @@
         case 'testing': return 0.6
         case 'dev_done': return 0.5
         case 'in_progress': return 0.35
-        case 'scheduled': return 0.2
-        case 'pending_review': return 0.1
+        case 'published': return 0.2
         default: return 0
       }
     }
@@ -30,8 +37,8 @@
       if (requirements.every(item => ['released', 'done'].includes(item.status))) return '已封板'
       if (requirements.some(item => ['testing', 'test_failed', 'test_passed', 'frozen'].includes(item.status))) return '测试'
       if (requirements.some(item => ['in_progress', 'dev_done'].includes(item.status))) return '开发'
-      if (requirements.some(item => item.status === 'pending_review')) return '评审'
       if (requirements.some(item => ['designing', 'changes_requested'].includes(item.designStatus))) return '设计'
+      if (requirements.some(item => item.status === 'published')) return '待认领'
       return '需求'
     }
 
@@ -75,7 +82,7 @@
       const undelivered = entries.reduce((sum, entry) => sum + entry.requirements.filter(item =>
         item.inScope !== false && !['delivered', 'not_needed'].includes(item.designStatus)).length, 0)
       const failed = entries.reduce((sum, entry) => sum + entry.requirements.filter(item => item.status === 'test_failed').length, 0)
-      const scheduled = entries.reduce((sum, entry) => sum + entry.requirements.filter(item => item.status === 'scheduled').length, 0)
+      const unclaimed = entries.reduce((sum, entry) => sum + entry.requirements.filter(requirementUnclaimed).length, 0)
       const doing = entries.reduce((sum, entry) => sum + entry.requirements.filter(item => ['in_progress', 'dev_done', 'testing'].includes(item.status)).length, 0)
       return h('div', { className: 'kpis' },
         h('div', { className: 'kpi' },
@@ -86,7 +93,7 @@
         h('div', { className: 'kpi' },
           h('div', { className: 'lab' }, h(DesignIcon, { name: 'iter', size: 12, className: 'ic', style: { color: 'var(--text-3)' } }), '需求总数'),
           h('div', { className: 'v' }, String(total)),
-          h('div', { className: 'd' }, `已排期 ${scheduled} · 进行中 ${doing}`),
+          h('div', { className: 'd' }, `待认领 ${unclaimed} · 进行中 ${doing}`),
         ),
         h('div', { className: 'kpi' },
           h('div', { className: 'lab' }, h(DesignIcon, { name: 'check-circle', size: 12, className: 'ic', style: { color: 'var(--green)' } }), '本月封板'),
@@ -120,7 +127,6 @@
             requirement.ownerId === uid ||
             requirement.designerId === uid ||
             requirement.testerId === uid ||
-            (requirement.reviewerIds ?? []).includes(uid) ||
             (requirement.devTasks ?? []).some(task => task.assigneeId === uid))
         }
         if (filter === 'active') return iteration.status === 'in_progress'
@@ -228,28 +234,76 @@
       )
     }
 
-    function phaseRows(requirements) {
-      const total = requirements.length
-      const pending = requirements.filter(item => ['pending_review', 'draft', 'changes_requested'].includes(item.status)).length
-      const reviewedStatus = new Set(['approved', 'scheduled', 'backlog', 'in_progress', 'dev_done', 'testing', 'test_failed', 'test_passed', 'frozen', 'released', 'done'])
-      const reviewed = requirements.filter(item =>
-        reviewedStatus.has(item.status) || (item.reviews ?? []).some(review => review.decision === 'approved')).length
-      const designReady = requirements.filter(item => ['delivered', 'not_needed'].includes(item.designStatus)).length
-      const designing = requirements.filter(item => ['designing', 'changes_requested'].includes(item.designStatus)).length
-      const devTasks = requirements.flatMap(item => item.devTasks ?? [])
-      const devDone = devTasks.filter(task => task.status === 'done').length
-      const devDoing = devTasks.filter(task => task.status === 'in_progress').length
-      const testRuns = requirements.flatMap(item => item.testRuns ?? [])
-      const testDone = testRuns.filter(run => run.status === 'passed' || run.status === 'failed').length
-      const released = requirements.filter(item => ['released', 'done'].includes(item.status)).length
-      const pct = (a, b) => b === 0 ? 0 : Math.round((a / b) * 100)
-      return [
-        { label: '需求与评审', meta: `${reviewed}/${total} 已评审`, pct: pct(reviewed, total), tone: pending > 0 ? 'progress' : total > 0 ? 'done' : 'idle' },
-        { label: '设计', meta: `${designReady}/${total} 已交付/无需`, pct: pct(designReady, total), tone: designing > 0 ? 'progress' : designReady === total && total > 0 ? 'done' : 'idle' },
-        { label: '开发', meta: `${devDone}/${devTasks.length} 端完成`, pct: pct(devDone, devTasks.length), tone: devDoing > 0 ? 'progress' : devTasks.length > 0 && devDone === devTasks.length ? 'done' : 'idle' },
-        { label: '测试', meta: `${testDone}/${testRuns.length} 轮完成`, pct: pct(testDone, testRuns.length), tone: testRuns.some(run => run.status === 'running') ? 'progress' : testRuns.length > 0 && testDone === testRuns.length ? 'done' : 'idle' },
-        { label: '封板', meta: `${released}/${total} 已发布`, pct: pct(released, total), tone: released === total && total > 0 ? 'done' : 'idle' },
-      ]
+    // 时间线：认领和工期都由服务端排好（同一人串行、不同人并行、从迭代开始日起算），
+    // 前端只把 plannedStart/EndDate 换算成百分比。行按设计 / 每个已认领端 / 测试排，
+    // 没人认领就不出行；工期为空的需求在行里标「待定」，不画实条。
+    function scheduleClaims(requirements, state) {
+      const claims = []
+      for (const requirement of requirements) {
+        if (requirement.status === 'cancelled') continue
+        const push = (kind, platformId, userId, days, start, end, tone) => {
+          if (!userId && days == null && !start) return
+          claims.push({
+            key: `${requirement.id}|${kind}${platformId ? `|${platformId}` : ''}`,
+            requirement,
+            kind,
+            platformId: platformId ?? null,
+            userId: userId ?? null,
+            name: userId ? (state.users.find(user => user.id === userId)?.name ?? userId) : '未认领',
+            days: typeof days === 'number' ? days : null,
+            start: parseDay(start),
+            end: parseDay(end),
+            tone,
+          })
+        }
+        push('design', null, requirement.designerId, requirement.designEstimateDays,
+          requirement.designPlannedStartDate, requirement.designPlannedEndDate, 'design')
+        for (const task of requirement.devTasks ?? []) {
+          if (!task.assigneeId) continue
+          push('dev', task.platformId, task.assigneeId, task.estimateDays,
+            task.plannedStartDate, task.plannedEndDate, task.status === 'done' ? 'done' : 'dev')
+        }
+        push('test', null, requirement.testerId, requirement.testEstimateDays,
+          requirement.testPlannedStartDate, requirement.testPlannedEndDate, 'test')
+      }
+      return claims
+    }
+
+    function scheduleRows(requirements, state) {
+      const claims = scheduleClaims(requirements, state)
+      const rows = []
+      const byKind = (kind, platformId) => claims.filter(claim =>
+        claim.kind === kind && (platformId === undefined || claim.platformId === platformId))
+      const design = byKind('design')
+      if (design.length > 0) rows.push({ key: 'design', label: '设计', claims: design })
+      // 端按平台配置顺序排；只出有认领的端。
+      const platforms = [...(state.platforms ?? [])].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+      const claimedPlatforms = [...new Set(claims.filter(claim => claim.kind === 'dev').map(claim => claim.platformId))]
+      for (const platformId of claimedPlatforms) {
+        const platform = platforms.find(item => item.id === platformId)
+        rows.push({
+          key: `dev-${platformId}`,
+          label: platform?.shortName ?? platform?.name ?? platformId,
+          claims: byKind('dev', platformId),
+        })
+      }
+      const test = byKind('test')
+      if (test.length > 0) rows.push({ key: 'test', label: '测试', claims: test })
+      return { rows, claims }
+    }
+
+    // 时间线窗口：优先用迭代起止；迭代没日期时退到所有计划日期的 min/max。
+    function scheduleWindow(iteration, claims) {
+      const start = parseDay(iteration?.startDate)
+      const end = parseDay(iteration?.endDate)
+      if (start !== null && end !== null && daysBetween(start, end) >= 0) {
+        return { start, end, fromIteration: true }
+      }
+      const dates = claims.flatMap(claim => [claim.start, claim.end]).filter(Boolean)
+      if (dates.length === 0) return null
+      const min = new Date(Math.min(...dates.map(date => date.getTime())))
+      const max = new Date(Math.max(...dates.map(date => date.getTime())))
+      return { start: min, end: max, fromIteration: false }
     }
 
     function devTaskChipMeta(task) {
@@ -268,10 +322,8 @@
     }
 
     function shortDay(value) {
-      const time = Date.parse(value)
-      if (Number.isNaN(time)) return '待定'
-      const date = new Date(time)
-      return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+      const date = parseDay(value)
+      return date === null ? '待定' : fmtDay(date)
     }
 
     // 人天保留一位小数，整数不带 .0（4 人天，不是 4.0 人天）。
@@ -280,44 +332,40 @@
       return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
     }
 
-    function phaseDateText(start, end, left, width) {
-      const startTime = Date.parse(start)
-      const endTime = Date.parse(end)
-      if (Number.isNaN(startTime) || Number.isNaN(endTime) || endTime < startTime) return '待定'
-      const at = fraction => shortDay(new Date(startTime + (endTime - startTime) * fraction).toISOString())
-      const from = at(left / 100)
-      const to = at(Math.min(100, (left + width) / 100))
-      return from === to ? from : `${from}→${to}`
+    // 计划日期 → 轨道百分比：整天数做分母，end 的右边界取 end+1 天，让一天宽的条也有宽度。
+    function schedulePct(window, date, isEnd) {
+      if (window === null || date === null) return null
+      const span = daysBetween(window.start, window.end) + 1
+      if (span <= 0) return null
+      const offset = daysBetween(window.start, date) + (isEnd ? 1 : 0)
+      return Math.min(100, Math.max(0, (offset / span) * 100))
     }
 
     // 和服务端 delete_requirement 同一条规则：只有早期状态、且没有下游记录时才能删；
     // 按钮提前隐藏，别让人点进 409。
     function requirementDeletable(requirement) {
-      const early = ['creating', 'create_failed', 'draft', 'pending_review', 'changes_requested'].includes(requirement.status)
+      const early = ['creating', 'create_failed', 'draft', 'published'].includes(requirement.status)
       if (!early) return false
       return !(requirement.designerId
         || requirement.testerId
         || (requirement.designVersions ?? []).length > 0
-        || (requirement.reviews ?? []).length > 0
         || (requirement.devTasks ?? []).some(task => task.assigneeId))
     }
 
     function RequirementCard({ requirement, state, onOpen, onOpenSession, onOpenDesign, onDelete }) {
       const owner = state.users.find(user => user.id === requirement.ownerId)
       const designer = requirement.designerId ? state.users.find(user => user.id === requirement.designerId) : null
-      const grouped = groupedPlatforms(state.platforms ?? [], state.platformGroups ?? [], requirement.platformIds)
       const allPlatforms = (state.platforms ?? []).filter(item => item.active !== false)
       const included = new Set(requirement.platformIds ?? [])
       const excluded = allPlatforms.filter(item => !included.has(item.id))
       const testRun = (requirement.testRuns ?? [])[(requirement.testRuns ?? []).length - 1]
       const tester = requirement.testerId ? state.users.find(user => user.id === requirement.testerId) : null
       const test = testChipMeta(testRun)
-      // 测试和设计一样，有人负责之前先把「待认领」摆出来，别只写一个没信息的「测试」。
-      const testChip = !testRun && !tester && (requirement.versions ?? []).length > 0 && !['released', 'done'].includes(requirement.status)
-        ? { tone: 'warn', glyph: '◇', label: '测试待认领' }
-        : test
-      const testChipLabel = testChip.label === '测试待认领' ? '测试待认领' : '测试'
+      // 没人认领测试就不摆测试徽标：卡片只展示已经有人接的部分。
+      const testChip = tester || testRun ? test : null
       const published = (requirement.versions ?? []).length > 0
+      // 只渲染已认领的开发端；发布后没认领就不出这一端的徽标。
+      const claimedTasks = (requirement.devTasks ?? []).filter(task => task.assigneeId)
       // 整张需求卡都可以点：标题、平台、底部都会跳到需求全量。
       // 键盘入口保留在标题链接上，卡片本身不再重复一个 tab 停留点。
       return h('article', {
@@ -344,24 +392,22 @@
         ),
         h('a', { className: 'rc-title', href: '#', onClick: event => { event.preventDefault(); event.stopPropagation(); onOpen(requirement.id) } }, requirement.title),
         h('div', { className: 'row wrap', style: { gap: '4px', margin: '8px 0' } },
-          published ? h(StatusChip, { kind: 'design', value: requirement.designStatus }) : null,
-          grouped.length === 0
-            ? h(DesignChip, { tone: 'idle', glyph: '○' }, '未设置平台')
-            : grouped.map(entry => h('span', { className: 'mxg', key: entry.group.id },
-                h('span', { className: 'gl2' }, `${entry.group.name} ${entry.items.length}`),
-                entry.items.map(item => {
-                  const task = (requirement.devTasks ?? []).find(candidate => candidate.platformId === item.id)
-                  const meta = devTaskChipMeta(task)
-                  return h(DesignChip, {
-                    key: item.id,
-                    tone: meta.tone,
-                    glyph: meta.glyph,
-                    title: `${item.name} ${meta.label}`,
-                  }, item.shortName ?? item.name)
-                }),
-              )),
-          h(DesignChip, { tone: testChip.tone, glyph: testChip.glyph, title: testChip.label }, testChipLabel),
+          requirement.designerId ? h(StatusChip, { kind: 'design', value: requirement.designStatus }) : null,
+          claimedTasks.map(task => {
+            const platform = (state.platforms ?? []).find(item => item.id === task.platformId)
+            const meta = devTaskChipMeta(task)
+            return h(DesignChip, {
+              key: task.platformId,
+              tone: meta.tone,
+              glyph: meta.glyph,
+              title: `${platform?.name ?? task.platformId} ${meta.label}`,
+            }, platform?.shortName ?? platform?.name ?? task.platformId)
+          }),
+          testChip !== null ? h(DesignChip, { tone: testChip.tone, glyph: testChip.glyph, title: testChip.label }, '测试') : null,
           requirement.release ? h(DesignChip, { tone: 'done', glyph: '▲' }, requirement.release.version) : null,
+          published && claimedTasks.length === 0 && !requirement.designerId && !tester
+            ? h(DesignChip, { tone: 'warn', glyph: '◇' }, '待认领')
+            : null,
           excluded.length > 0
             ? h('span', { className: 'mna2', title: `不涉及：${excluded.map(item => item.name).join('、')}` }, `不涉及 ${excluded.length}`)
             : null,
@@ -387,11 +433,12 @@
         }
         const latestVersion = (requirement.versions ?? [])[(requirement.versions ?? []).length - 1]
         if (latestVersion) {
-          events.push({ at: latestVersion.at, who: owner?.id ?? requirement.ownerId, text: `${requirement.code} 提交了需求 v${latestVersion.version}`, sub: latestVersion.summary || '需求提交' })
+          events.push({ at: latestVersion.at, who: owner?.id ?? requirement.ownerId, text: `${requirement.code} 发布了需求 v${latestVersion.version}`, sub: latestVersion.summary || '需求发布' })
         }
-        const latestReview = (requirement.reviews ?? [])[(requirement.reviews ?? []).length - 1]
-        if (latestReview) {
-          events.push({ at: latestReview.at, who: latestReview.by, text: `${requirement.code} 评审${REVIEW_DECISION_LABELS[latestReview.decision] ?? latestReview.decision}`, sub: latestReview.comment || '评审记录' })
+        for (const task of requirement.devTasks ?? []) {
+          if (task.claimedAt && task.assigneeId) {
+            events.push({ at: task.claimedAt, who: task.assigneeId, text: `${requirement.code} 认领了 ${platformName(state.platforms, task.platformId)} 开发`, sub: task.estimateDays != null ? `${dayCount(task.estimateDays)} 人天` : '工期待定' })
+          }
         }
         for (const task of requirement.devTasks ?? []) {
           if (task.finishedAt) events.push({ at: task.finishedAt, who: task.assigneeId, text: `${requirement.code} ${platformName(state.platforms, task.platformId)} 开发完成`, sub: task.mrUrl ? '已提交 MR' : '开发任务' })
@@ -434,13 +481,14 @@
       const phase = iterationPhaseLabel(iteration, inScope)
       const progress = requirementsProgress(inScope)
       const risk = iterationRisk(requirements)
-      const rows = phaseRows(inScope)
+      const schedule = scheduleRows(inScope, state)
+      const scheduleWin = scheduleWindow(iteration, schedule.claims)
       const designReady = requirements.filter(item => ['delivered', 'not_needed'].includes(item.designStatus)).length
       const activity = recentRequirementActivity(state, requirements)
-      // 「待评审」只数真的提交了、等评审的需求；草稿和退回重写还没到评审这一步。
-      const pendingReview = requirements.filter(item => item.status === 'pending_review')
+      // 「待认领」= 已发布但设计/开发/测试都还没人接。
+      const unclaimed = requirements.filter(requirementUnclaimed)
       const doing = requirements.filter(item => ['in_progress', 'dev_done', 'testing'].includes(item.status))
-      const visible = reqFilter === 'review' ? pendingReview : reqFilter === 'active' ? doing : requirements
+      const visible = reqFilter === 'claim' ? unclaimed : reqFilter === 'active' ? doing : requirements
       const removeRequirement = async () => {
         if (deleteTarget === null || deleting) return
         setDeleting(true)
@@ -460,18 +508,10 @@
           setDeleting(false)
         }
       }
-      const windows = {
-        '需求与评审': { left: 0, width: 12 },
-        '设计': { left: 12, width: 21 },
-        '开发': { left: 27, width: 45 },
-        '测试': { left: 73, width: 21 },
-        '封板': { left: 96, width: 4 },
-      }
       const axis = [0, 33, 66, 100].map(fraction => {
-        const startTime = Date.parse(iteration.startDate)
-        const endTime = Date.parse(iteration.endDate)
-        if (Number.isNaN(startTime) || Number.isNaN(endTime)) return '待定'
-        return shortDay(new Date(startTime + (endTime - startTime) * (fraction / 100)).toISOString())
+        if (scheduleWin === null) return '待定'
+        const span = daysBetween(scheduleWin.start, scheduleWin.end)
+        return fmtDay(addDays(scheduleWin.start, Math.round(span * (fraction / 100))))
       })
       return h('div', { className: 'page' },
         h('div', { className: 'head-card' },
@@ -499,35 +539,65 @@
               h('div', { className: 'tl-head' },
                 h('span'),
                 h('div', { className: 'axis' }, axis.map((label, index) => h('span', { key: index }, label))),
-                h('span', null, '计划'),
+                h('span', null, scheduleWin === null ? '计划' : scheduleWin.fromIteration ? '计划' : '按计划日期'),
               ),
-              h('div', { className: 'timeline' },
-                rows.map(row => {
-                  const window = windows[row.label] ?? { left: 0, width: 10 }
-                  const barClass = row.tone === 'done' ? 'green' : row.tone === 'progress' ? '' : 'idle'
-                  return h('div', { className: 'tl-row', key: row.label },
-                    h('div', { className: 'tl-name' },
-                      h('span', { className: `chip chip--${row.tone === 'done' ? 'done' : row.tone === 'progress' ? 'prog' : 'idle'}`, style: { height: '16px', padding: '0 5px' } },
-                        h('span', { className: 'gl' }, row.tone === 'done' ? '✓' : row.tone === 'progress' ? '◐' : '○')),
-                      row.label,
-                    ),
-                    h('div', { className: 'tl-track' },
-                      h('span', {
-                        className: `tl-bar ${barClass}`,
-                        title: row.meta,
-                        style: { left: `${window.left}%`, width: `${window.width}%` },
-                      }, row.tone === 'progress' && window.width >= 15 ? row.meta : ''),
-                    ),
-                    h('div', { className: 'tl-date' }, phaseDateText(iteration.startDate, iteration.endDate, window.left, window.width)),
-                  )
-                }),
-              ),
+              schedule.rows.length === 0
+                ? h('div', { className: 'tl-empty' },
+                    h(DesignIcon, { name: 'calendar', size: 20 }),
+                    h('b', null, '还没有人认领'),
+                    h('span', null, '设计、开发、测试认领并填了工期后，这里会自动排出行；同一个人串行、不同人并行。'))
+                : h('div', { className: 'timeline' },
+                    schedule.rows.map(row => {
+                      // 行背景带：本行已排期 claim 的最早开始 → 最晚结束。
+                      const dated = row.claims.filter(claim => claim.start !== null && claim.end !== null)
+                      const bandLeft = dated.length === 0 ? null : schedulePct(scheduleWin, new Date(Math.min(...dated.map(claim => claim.start.getTime()))), false)
+                      const bandRight = dated.length === 0 ? null : schedulePct(scheduleWin, new Date(Math.max(...dated.map(claim => claim.end.getTime()))), true)
+                      const tbd = row.claims.filter(claim => claim.start === null)
+                      return h('div', { className: 'tl-row', key: row.key },
+                        h('div', { className: 'tl-name' }, row.label),
+                        h('div', { className: 'tl-track' },
+                          bandLeft !== null && bandRight !== null && bandRight > bandLeft
+                            ? h('span', { className: 'tl-band', style: { left: `${bandLeft}%`, width: `${bandRight - bandLeft}%` } })
+                            : null,
+                          row.claims.map(claim => {
+                            if (claim.start === null || claim.end === null) {
+                              return h('span', {
+                                className: 'tl-bar is-tbd',
+                                key: claim.key,
+                                title: `${claim.requirement.code} · ${claim.name} · 工期待定`,
+                                style: { left: '0%', width: '100%' },
+                              })
+                            }
+                            const left = schedulePct(scheduleWin, claim.start, false)
+                            const right = schedulePct(scheduleWin, claim.end, true)
+                            const width = Math.max(1.2, (right ?? 0) - (left ?? 0))
+                            const title = `${claim.requirement.code}「${claim.requirement.title}」· ${claim.name}`
+                              + (claim.days != null ? ` · ${dayCount(claim.days)} 人天` : '')
+                              + ` · ${fmtDay(claim.start)}→${fmtDay(claim.end)}`
+                            return h('span', {
+                              className: `tl-bar is-${claim.tone}`,
+                              key: claim.key,
+                              title,
+                              style: { left: `${left ?? 0}%`, width: `${width}%` },
+                            }, width >= 12 ? `${claim.requirement.code} ${claim.name}` : '')
+                          }),
+                        ),
+                        h('div', { className: 'tl-date' },
+                          dated.length === 0
+                            ? (tbd.length > 0 ? `待定 ${tbd.length}` : '—')
+                            : `${fmtDay(new Date(Math.min(...dated.map(claim => claim.start.getTime()))))}→${fmtDay(new Date(Math.max(...dated.map(claim => claim.end.getTime()))))}`
+                              + (tbd.length > 0 ? ` +待定 ${tbd.length}` : ''),
+                        ),
+                      )
+                    }),
+                  ),
               h('div', { className: 'summary-line' },
                 h(DesignChip, { tone: designReady === requirements.length && requirements.length > 0 ? 'done' : 'prog', glyph: designReady === requirements.length ? '✓' : '◐' }, `设计 ${designReady}/${requirements.length} 交付`),
+                h(DesignChip, { tone: unclaimed.length > 0 ? 'warn' : 'idle', glyph: unclaimed.length > 0 ? '◇' : '○' }, `待认领 ${unclaimed.length}`),
                 h(DesignChip, { tone: doing.length > 0 ? 'prog' : 'idle', glyph: doing.length > 0 ? '◐' : '○' }, `开发/测试 ${doing.length}/${requirements.length}`),
                 h(DesignChip, { tone: risk.count > 0 ? 'warn' : 'idle', glyph: risk.count > 0 ? '◷' : '○' }, risk.count > 0 ? risk.text : '无风险'),
                 h('span', { className: 'badge', style: { marginLeft: 'auto' } },
-                  h(DesignIcon, { name: 'branch', size: 11 }), '设计与开发轨道重叠（无固定阶段依赖）'),
+                  h(DesignIcon, { name: 'branch', size: 11 }), '同一人串行 · 不同人并行 · 从迭代开始日算起'),
               ),
             ),
             h('div', { className: 'section-hd', style: { marginTop: 0 } },
@@ -535,7 +605,7 @@
               h('span', { className: 'n' }, String(requirements.length)),
               h('div', { className: 'r' },
                 h('div', { className: 'seg' },
-                  [['all', '全部'], ['review', `待评审 ${pendingReview.length}`], ['active', `进行中 ${doing.length}`]].map(([key, label]) =>
+                  [['all', '全部'], ['claim', `待认领 ${unclaimed.length}`], ['active', `进行中 ${doing.length}`]].map(([key, label]) =>
                     h('button', { key, type: 'button', className: reqFilter === key ? 'active' : '', onClick: () => setReqFilter(key) }, label)),
                 ),
                 canCreate ? h('button', { className: 'btn btn-sm btn-primary', type: 'button', onClick: onCreateRequirement },
@@ -543,8 +613,8 @@
               ),
             ),
             h('p', { className: 'tiny muted', style: { margin: '-4px 0 14px' } },
-              '每张需求卡只看', h('b', null, '设计状态'), '和涉及平台的进展；能认领的位置直接点「认领」，写文档、提交、变更在',
-              h('b', null, '会话'), '里由 skill 完成。点标题进入「需求全量」。'),
+              '需求发布后由设计、各端开发和测试各自认领；认领时填的工期决定时间线。写文档、发布、变更在',
+              h('b', null, '会话'), '里由 skill 完成，点标题进入「需求全量」。'),
             visible.length === 0
               ? h('div', { className: 'empty-page' },
                   h(DesignIcon, { name: 'iter', size: 28 }),
@@ -668,14 +738,102 @@
       )
     }
 
-    function RequirementPageView({ ctx, state, requirement, onOpenPrototype, onOpenDesignCanvas, onJoinRequirement, onResetDesign, prototypeVersionFocus = null, onPrototypeVersionFocusDone = null }) {
+    // 认领 / 改工期共用同一个对话框：以「人天」为准，改结束日期就反推人天。
+    // 起始日取这条 claim 已有的计划开始日，否则取迭代开始日（和服务端排期口径一致）。
+    function WorkPlanDialog({ title, target, requirement, state, busy, error, onSubmit, onClose }) {
+      const modal = useModalBehavior(onClose, !busy)
+      const startFallback = parseDay(
+        target.kind === 'design' ? requirement.designPlannedStartDate
+          : target.kind === 'test' ? requirement.testPlannedStartDate
+            : (requirement.devTasks ?? []).find(task => task.platformId === target.platformId)?.plannedStartDate,
+      ) ?? parseDay((state.iterations ?? []).find(item => item.id === requirement.iterationId)?.startDate)
+      const existingDays = target.kind === 'design' ? requirement.designEstimateDays
+        : target.kind === 'test' ? requirement.testEstimateDays
+          : (requirement.devTasks ?? []).find(task => task.platformId === target.platformId)?.estimateDays
+      const existingEnd = target.kind === 'design' ? requirement.designPlannedEndDate
+        : target.kind === 'test' ? requirement.testPlannedEndDate
+          : (requirement.devTasks ?? []).find(task => task.platformId === target.platformId)?.plannedEndDate
+      const [days, setDays] = useState(existingDays != null ? String(existingDays) : '')
+      const [endDate, setEndDate] = useState(typeof existingEnd === 'string' ? existingEnd.slice(0, 10) : '')
+      const parsedDays = days.trim() === '' ? null : Number(days)
+      const daysValid = parsedDays === null || (Number.isFinite(parsedDays) && parsedDays > 0 && parsedDays <= 365)
+      // 改人天 → 结束日期跟着动；改日期 → 人天反推。两边都能留空（待定）。
+      const changeDays = (value) => {
+        setDays(value)
+        const number = Number(value)
+        if (value.trim() === '') { setEndDate(''); return }
+        if (startFallback === null || !Number.isFinite(number) || number <= 0) return
+        const end = addDays(startFallback, Math.ceil(number) - 1)
+        setEndDate(`${end.getFullYear()}-${String(end.getMonth() + 1).padStart(2, '0')}-${String(end.getDate()).padStart(2, '0')}`)
+      }
+      const changeEndDate = (value) => {
+        setEndDate(value)
+        const picked = parseDay(value)
+        if (picked === null || startFallback === null) return
+        const span = daysBetween(startFallback, picked) + 1
+        setDays(span > 0 ? String(span) : '')
+      }
+      const submit = () => {
+        if (busy) return
+        const plan = {}
+        if (days.trim() === '' && endDate.trim() === '') plan.clearEstimate = true
+        else if (days.trim() !== '') plan.estimateDays = Number(days)
+        else plan.endDate = endDate
+        onSubmit(plan)
+      }
+      const canSubmit = daysValid && (days.trim() !== '' || endDate.trim() !== '' || existingDays != null)
+      return h('div', { className: 'dsh-wb-overlay', ...modal.overlayProps },
+        h('div', { className: 'dsh-wb-dialog', ...modal.dialogProps },
+          h('h2', { id: modal.titleId }, title),
+          h('p', { className: 'tiny muted', style: { marginTop: 0 } },
+            target.kind === 'dev' ? `开发 · ${platformName(state.platforms, target.platformId)}` : target.kind === 'design' ? '设计' : '测试',
+            startFallback !== null ? ` · 从 ${fmtDay(startFallback)} 起算（同一人手上还有别的需求时会自动往后顺延）` : ' · 迭代还没设开始日，排期待定'),
+          h('div', { className: 'work-plan' },
+            h('label', { className: 'dsh-wb-field' },
+              h('span', null, '预计工期（人天）'),
+              h('input', {
+                className: 'dsh-wb-input',
+                type: 'number',
+                min: '0.5',
+                step: '0.5',
+                value: days,
+                placeholder: '留空 = 待定',
+                onChange: event => changeDays(event.target.value),
+              }),
+            ),
+            h('label', { className: 'dsh-wb-field' },
+              h('span', null, '预计结束日期'),
+              h('input', {
+                className: 'dsh-wb-input',
+                type: 'date',
+                value: endDate,
+                onChange: event => changeEndDate(event.target.value),
+              }),
+            ),
+          ),
+          !daysValid ? h('div', { className: 'dsh-wb-dialog-err' }, '工期要在 0.5 ~ 365 人天之间') : null,
+          error !== '' ? h('div', { className: 'dsh-wb-dialog-err' }, error) : null,
+          h('div', { className: 'dsh-wb-note', style: { marginTop: '8px' } },
+            days.trim() === '' && endDate.trim() === ''
+              ? '留空表示「待定」：不参与自动排期，也不影响别人；之后在卡片上点「改工期」随时能补。'
+              : '人天优先：改结束日期会按起始日反推人天；同一人手上的需求按认领顺序串行排。'),
+          h('div', { className: 'dsh-wb-dialog-actions' },
+            h('button', { className: 'dsh-wb-btn', type: 'button', disabled: busy, onClick: onClose }, '取消'),
+            h('button', { className: 'dsh-wb-btn dsh-wb-btn--primary', type: 'button', disabled: busy || !canSubmit, onClick: submit },
+              busy ? '保存中…' : target.mode === 'claim' ? '认领' : '保存工期'),
+          ),
+        ),
+      )
+    }
+
+    function RequirementPageView({ ctx, state, requirement, onOpenPrototype, onOpenDesignCanvas, onJoinRequirement, onResetDesign, onReload, prototypeVersionFocus = null, onPrototypeVersionFocusDone = null }) {
       usePreviewTickets([requirement.id])
       // 需求页的缩略图直接在弹层里放大看，不再依赖会话右栏。
       const [shotPreview, setShotPreview] = useState(null)
-      // 「认领」：卡片还是待认领、本人又能接这个位置时，状态徽标换成认领按钮。
-      const [claimTarget, setClaimTarget] = useState(null)
-      const [claimBusy, setClaimBusy] = useState(false)
-      const [claimError, setClaimError] = useState('')
+      // 认领 / 改工期共用同一个弹层：以人天为准，结束日期可反推。
+      const [planTarget, setPlanTarget] = useState(null)
+      const [planBusy, setPlanBusy] = useState(false)
+      const [planError, setPlanError] = useState('')
       const [resetDesignOpen, setResetDesignOpen] = useState(false)
       const [resetDesignBusy, setResetDesignBusy] = useState(false)
       const [resetDesignError, setResetDesignError] = useState('')
@@ -722,7 +880,10 @@
       const versions = requirement.versions ?? []
       const designVersions = requirement.designVersions ?? []
       const devTasks = requirement.devTasks ?? []
+      // 估时合计把设计 / 各端开发 / 测试都算上：工期填了的人天之和。
       const estimateTotal = devTasks.reduce((sum, task) => sum + (typeof task.estimateDays === 'number' ? task.estimateDays : 0), 0)
+        + (typeof requirement.designEstimateDays === 'number' ? requirement.designEstimateDays : 0)
+        + (typeof requirement.testEstimateDays === 'number' ? requirement.testEstimateDays : 0)
       const testRuns = requirement.testRuns ?? []
       const latestTest = testRuns[testRuns.length - 1] ?? null
       const testReportArtifacts = artifacts.filter(artifact => artifact.kind === 'test-report')
@@ -961,8 +1122,10 @@
       const logs = []
       for (const version of versions) logs.push({ at: version.at, who: requirement.ownerId, text: `提交需求总述 v${version.version}`, sub: version.summary || '需求提交' })
       for (const version of designVersions) logs.push({ at: version.at, who: version.by ?? requirement.designerId, text: `交付设计 d${version.version}`, sub: version.summary || '设计交付' })
-      for (const review of requirement.reviews ?? []) logs.push({ at: review.at, who: review.by, text: `${REVIEW_DECISION_LABELS[review.decision] ?? review.decision}需求 v${review.version ?? versions.length}`, sub: review.comment || '评审记录' })
+      if (requirement.designClaimedAt) logs.push({ at: requirement.designClaimedAt, who: requirement.designerId, text: '认领设计', sub: requirement.designEstimateDays == null ? '工期待定' : `预计 ${dayCount(requirement.designEstimateDays)} 人天` })
+      if (requirement.testClaimedAt) logs.push({ at: requirement.testClaimedAt, who: requirement.testerId, text: '认领测试', sub: requirement.testEstimateDays == null ? '工期待定' : `预计 ${dayCount(requirement.testEstimateDays)} 人天` })
       for (const task of devTasks) {
+        if (task.claimedAt) logs.push({ at: task.claimedAt, who: task.assigneeId, text: `认领 ${platformName(state.platforms, task.platformId)} 开发`, sub: task.estimateDays == null ? '工期待定' : `预计 ${dayCount(task.estimateDays)} 人天` })
         if (task.startedAt) logs.push({ at: task.startedAt, who: task.assigneeId, text: `${platformName(state.platforms, task.platformId)} 开始开发`, sub: DEV_STATUS_LABELS[task.status] ?? task.status })
         if (task.finishedAt) logs.push({ at: task.finishedAt, who: task.assigneeId, text: `${platformName(state.platforms, task.platformId)} 开发完成`, sub: task.mrUrl ? '已提交 MR' : '开发任务' })
       }
@@ -1108,38 +1271,32 @@
         const pipelineUrl = safeHttpUrl(task?.pipelineUrl)
         const mrHref = gitlabLive ? mrUrl : ''
         const pipelineHref = gitlabLive ? pipelineUrl : ''
-        // 卡片上直接写清卡在哪：流水线失败、设计没交付、需求没批、没人认领。
+        // 卡片上直接写清卡在哪：流水线失败、设计没交付、没提交 MR。
+        // 认领本身不再是阻塞项：没被认领的端根本不出卡片，认领入口在下面统一给。
         const blockers = []
         if (task?.pipelineStatus === 'failed') blockers.push(h(DesignChip, { key: 'pipeline', tone: 'block', glyph: '!' }, '流水线失败'))
         if (!['delivered', 'not_needed'].includes(requirement.designStatus)) blockers.push(h(DesignChip, { key: 'design', tone: 'warn' }, '设计未交付'))
-        if (!['approved', 'scheduled', 'in_progress', 'dev_done', 'testing', 'test_failed', 'test_passed'].includes(requirement.status)) {
-          blockers.push(h(DesignChip, { key: 'review', tone: 'idle' }, '需求未通过评审'))
-        }
-        if (task === undefined || !task.assigneeId) blockers.push(h(DesignChip, { key: 'claim', tone: 'idle' }, '待认领'))
         if (task?.status === 'done' && !task.mrUrl) blockers.push(h(DesignChip, { key: 'mr', tone: 'warn' }, '未提交 MR'))
-        const timing = task?.startedAt || task?.finishedAt
+        // 排期由服务端算好：有计划窗口就显示计划，开工/完工时间补在后面。
+        const planned = task?.plannedStartDate && task?.plannedEndDate
+          ? `计划 ${shortDay(task.plannedStartDate)} → ${shortDay(task.plannedEndDate)}`
+          : null
+        const actual = task?.startedAt || task?.finishedAt
           ? `${relativeTime(task.startedAt ?? task.finishedAt)}`
-          : iteration?.startDate && iteration?.endDate
-            ? `计划 ${shortDay(iteration.startDate)} → ${shortDay(iteration.endDate)}`
-            : '未排期'
+          : null
+        const timing = [planned, actual].filter(Boolean).join(' · ') || '排期待定'
         return roleCard({
           key: `dev-${platform.id}`,
           icon: 'branch',
           role: `开发 · ${platform.name}`,
           person: assignee,
           fallback: '待认领',
-          chip: claimablePlatform(platform)
-            ? h('button', {
-                className: 'pclaim',
-                type: 'button',
-                onClick: () => openClaimDialog({ kind: 'dev', platformId: platform.id, label: `开发 · ${platform.name}` }),
-              }, '认领')
-            : h(DesignChip, { tone: meta.tone, glyph: meta.glyph }, meta.label),
+          chip: h(DesignChip, { tone: meta.tone, glyph: meta.glyph }, meta.label),
           body: h('dl', { className: 'kv2' },
             h('dt', null, '时间'),
             h('dd', null, timing),
-            estimateDays === null ? null : h('dt', null, '估时'),
-            estimateDays === null ? null : h('dd', null,
+            estimateDays === null ? h('dt', null, '工期') : h('dt', null, '估时'),
+            estimateDays === null ? h('dd', { className: 'muted' }, '待定') : h('dd', null,
               `估 ${dayCount(estimateDays)} 人天`
               + (usedDays === null ? '' : ` · 已用 ${dayCount(Math.max(usedDays, 0.1))} 天`),
             ),
@@ -1172,50 +1329,74 @@
             h('dt', null, '依赖/阻塞'),
             h('dd', null, blockers.length > 0 ? blockers : '无'),
           ),
+          actions: [planButton('dev', platform.id, task?.assigneeId, `plan-dev-${platform.id}`)].filter(Boolean),
         })
       }
-      // 认领入口长在卡片上：卡片还是「待认领」、本人又能接这个位置时，
-      // 右上角的状态徽标换成「认领」按钮；确认后卡片写成本人并打开会话。
+      // 认领：发布之后各端自己认领，产品不预先分配端和人；认领时顺手填工期（可留空）。
+      // 没有前置流程约束——测试不必等开发完成，设计也不必等谁批准。
       const me = state.currentUser
       const myRoles = me.roles ?? []
       const myActiveRole = me.activeRole || myRoles[0] || ''
       const myPlatformIds = [...(me.platforms ?? []), ...(me.activePlatformIds ?? [])]
-      const claimStatusOpen = !['creating', 'create_failed', 'frozen', 'released', 'done'].includes(requirement.status)
-      const claimDevStatus = ['approved', 'scheduled', 'in_progress', 'dev_done', 'test_failed', 'test_passed'].includes(requirement.status)
-      const claimablePlatform = platform => {
-        if (!published || !claimDevStatus || typeof onJoinRequirement !== 'function') return false
-        if (myActiveRole !== 'dev' || !myRoles.includes('dev')) return false
-        if ((me.platforms ?? []).length > 0 && !myPlatformIds.includes(platform.id)) return false
-        const task = devTasks.find(candidate => candidate.platformId === platform.id)
-        return task === undefined || (!task.assigneeId && task.status !== 'done')
-      }
-      const claimableDesign = published && claimStatusOpen
+      const canPlan = myRoles.includes('lead') || myRoles.includes('admin')
+      // 草稿还没发布、以及已冻结/上线/完成的，不再接受新认领（和服务端 check_claimable 同口径）。
+      const claimable = published
+        && !['creating', 'create_failed', 'draft', 'frozen', 'released', 'done', 'cancelled'].includes(requirement.status)
         && typeof onJoinRequirement === 'function'
-        && myActiveRole === 'design' && myRoles.includes('design')
+      const claimDesignOpen = claimable && (canPlan || (myActiveRole === 'design' && myRoles.includes('design')))
         && !requirement.designerId
         && !['not_needed', 'delivered'].includes(requirement.designStatus)
-      // 测试负责人：开发做完到测试收尾之间可以认领；提交时也可以直接指定。
-      const claimTestStatus = ['dev_done', 'testing', 'test_failed', 'test_passed'].includes(requirement.status)
-      const claimableTest = published && claimTestStatus
-        && typeof onJoinRequirement === 'function'
-        && myActiveRole === 'qa' && myRoles.includes('qa')
+      // 端不再提前分配：能接的人自己挑一个还没人接的端。
+      const claimPlatforms = claimable && (canPlan || (myActiveRole === 'dev' && myRoles.includes('dev')))
+        ? (state.platforms ?? [])
+            .filter(platform => platform.active !== false)
+            .filter(platform => canPlan || (me.platforms ?? []).length === 0 || myPlatformIds.includes(platform.id))
+            .filter(platform => {
+              const task = devTasks.find(candidate => candidate.platformId === platform.id)
+              return task === undefined || (!task.assigneeId && task.status !== 'done')
+            })
+        : []
+      const claimTestOpen = claimable && (canPlan || (myActiveRole === 'qa' && myRoles.includes('qa')))
         && !requirement.testerId
-      const openClaimDialog = target => {
-        setClaimTarget(target)
-        setClaimError('')
+      const openPlan = target => {
+        setPlanTarget(target)
+        setPlanError('')
       }
-      const confirmClaim = () => {
-        if (claimBusy || claimTarget === null) return
-        setClaimBusy(true)
-        setClaimError('')
-        Promise.resolve(onJoinRequirement(requirement, {
-          kind: claimTarget.kind,
-          platformId: claimTarget.kind === 'dev' ? claimTarget.platformId : undefined,
-        }))
-          .then(() => setClaimTarget(null))
-          .catch(reason => setClaimError(reason instanceof Error ? reason.message : String(reason)))
-          .finally(() => setClaimBusy(false))
+      const closePlan = () => { if (!planBusy) setPlanTarget(null) }
+      // 认领走 joinRequirement（认领 + 准备本人会话 + 刷新）；改工期只写排期。
+      const submitPlan = plan => {
+        if (planBusy || planTarget === null) return
+        setPlanBusy(true)
+        setPlanError('')
+        const target = planTarget
+        const platformId = target.kind === 'dev' ? target.platformId : undefined
+        const done = target.mode === 'claim'
+          ? Promise.resolve(onJoinRequirement(requirement, { kind: target.kind, platformId, ...plan }))
+          : api(`requirements/${encodeURIComponent(requirement.id)}/work-plan`, {
+              method: 'POST',
+              body: JSON.stringify({ kind: target.kind, platformId, ...plan }),
+            }).then(() => (typeof onReload === 'function' ? onReload() : null))
+        Promise.resolve(done)
+          .then(() => setPlanTarget(null))
+          .catch(reason => setPlanError(reason instanceof Error ? reason.message : String(reason)))
+          .finally(() => setPlanBusy(false))
       }
+      // 已认领的工期，认领人本人或负责人随时能改。
+      const canPlanKind = (kind, platformId, holderId) =>
+        claimable && typeof onReload === 'function'
+        && (canPlan || holderId === me.id)
+        && (kind !== 'dev' || platformId !== undefined)
+      const planButton = (kind, platformId, holderId, key) => canPlanKind(kind, platformId, holderId)
+        ? h('button', {
+            className: 'pact',
+            type: 'button',
+            key: key ?? `plan-${kind}`,
+            onClick: () => openPlan({ mode: 'update', kind, platformId }),
+          }, h(DesignIcon, { name: 'calendar', size: 13 }), '改工期')
+        : null
+      const planText = (days, start, end) => days == null
+        ? '工期待定'
+        : `${dayCount(days)} 人天${start ? ` · ${shortDay(start)} → ${shortDay(end)}` : ''}`
       // 删除设计只处理还没交付的稿子；已交付的版本留给返工流程，避免抽走开发依据。
       const canResetDesign = published
         && (requirement.designStatus === 'unclaimed' || requirement.designStatus === 'designing')
@@ -1370,23 +1551,16 @@
               onToggle: () => setPrototypeVersionsOpen(value => !value),
             }),
           }),
-          // 设计：自己的会话 + 设计画布；设计稿「打开」也进设计画布。
-          published ? roleCard({
+          // 设计：被认领后才出卡片；「打开」进设计画布。
+          published && requirement.designerId ? roleCard({
             key: 'role-design',
             icon: 'package',
             role: '设计',
             person: designer,
-            fallback: requirement.designStatus === 'not_needed' ? '无需设计' : '待认领',
-            chip: claimableDesign
-              ? h('button', {
-                  className: 'pclaim',
-                  type: 'button',
-                  onClick: () => openClaimDialog({ kind: 'design', label: '设计' }),
-                }, '认领')
-              // 抬头已经写了「待认领」，这里说工作状态，别重复同一个词
-              : requirement.designStatus === 'unclaimed'
-                ? h(DesignChip, { tone: 'idle', glyph: '○' }, '未开始')
-                : h(StatusChip, { kind: 'design', value: requirement.designStatus }),
+            fallback: '待认领',
+            chip: requirement.designStatus === 'unclaimed'
+              ? h(DesignChip, { tone: 'idle', glyph: '○' }, '未开始')
+              : h(StatusChip, { kind: 'design', value: requirement.designStatus }),
             body: [
               displayedDesignItems.length === 0
                 ? h('div', { className: 'narep', style: { margin: 0 } }, h(DesignIcon, { name: 'package' }), designDelivered ? '已交付，但还没有可预览文件。' : '设计还没开始，在会话里梳理页面后开始做。')
@@ -1403,19 +1577,23 @@
                         : undefined,
                     })),
                   ),
+              h('div', { className: 'tiny muted' }, `工期 ${planText(requirement.designEstimateDays, requirement.designPlannedStartDate, requirement.designPlannedEndDate)}`),
               requirement.designUpdatedAt ? h('div', { className: 'tiny', style: { color: 'var(--amber)' } }, '设计晚于开发更新，需评估返工。') : null,
             ],
-            actions: canResetDesign
-              ? [h('button', {
-                  className: 'pact is-danger',
-                  type: 'button',
-                  key: 'reset-design',
-                  onClick: () => {
-                    setResetDesignError('')
-                    setResetDesignOpen(true)
-                  },
-                }, h(DesignIcon, { name: 'trash', size: 13 }), '删除设计')]
-              : null,
+            actions: [
+              planButton('design', undefined, requirement.designerId, 'plan-design'),
+              canResetDesign
+                ? h('button', {
+                    className: 'pact is-danger',
+                    type: 'button',
+                    key: 'reset-design',
+                    onClick: () => {
+                      setResetDesignError('')
+                      setResetDesignOpen(true)
+                    },
+                  }, h(DesignIcon, { name: 'trash', size: 13 }), '删除设计')
+                : null,
+            ].filter(Boolean),
             corner: typeof onOpenDesignCanvas === 'function'
               ? cornerAction('打开设计画布', () => {
                   const first = designItems.find(item => item.path !== '')
@@ -1444,12 +1622,11 @@
               onToggle: () => setDesignVersionsOpen(value => !value),
             }),
           }) : null,
-          published ? endPlatforms.map(devCard) : null,
-          published && endPlatforms.length === 0
-            ? h('div', { className: 'narep', style: { margin: 0 } }, h(DesignIcon, { name: 'minus' }), '未设置涉及平台。')
-            : null,
-          // 测试：测试会话 + 测试轮次/证据，后续再加测试列表工作面。
-          published ? roleCard({
+          // 开发：每个被认领的端一张卡；没人认领就不出卡（认领入口在下面的面板里）。
+          published ? endPlatforms.filter(platform =>
+            devTasks.some(task => task.platformId === platform.id && task.assigneeId)).map(devCard) : null,
+          // 测试：被认领或有测试轮次才出卡片。
+          published && (requirement.testerId || testRuns.length > 0) ? roleCard({
             key: 'role-test',
             icon: 'shield',
             role: '测试',
@@ -1457,20 +1634,15 @@
               ?? (latestTest ? state.users.find(user => user.id === latestTest.by) ?? null : null)
               ?? (testSession?.createdBy ? state.users.find(user => user.id === testSession.createdBy) ?? null : null),
             fallback: '待认领',
-            chip: claimableTest
-              ? h('button', {
-                  className: 'pclaim',
-                  type: 'button',
-                  onClick: () => openClaimDialog({ kind: 'test', label: '测试' }),
-                }, '认领')
-              : latestTest
-                ? h(DesignChip, { tone: latestTest.status === 'passed' ? 'done' : latestTest.status === 'failed' ? 'block' : 'warn', glyph: latestTest.status === 'passed' ? '✓' : latestTest.status === 'failed' ? '!' : '◷' }, `测试${TEST_STATUS_LABELS[latestTest.status] ?? latestTest.status}`)
-                : h(DesignChip, { tone: 'idle', glyph: '○' }, '未开始测试'),
+            chip: latestTest
+              ? h(DesignChip, { tone: latestTest.status === 'passed' ? 'done' : latestTest.status === 'failed' ? 'block' : 'warn', glyph: latestTest.status === 'passed' ? '✓' : latestTest.status === 'failed' ? '!' : '◷' }, `测试${TEST_STATUS_LABELS[latestTest.status] ?? latestTest.status}`)
+              : h(DesignChip, { tone: 'idle', glyph: '○' }, '未开始测试'),
             body: [
               h('div', { className: 'pstat' },
                 h('b', null, `${testRuns.length} 轮测试`),
                 h('span', { className: 'tiny muted' }, `证据 ${testReportArtifacts.length} 份`),
               ),
+              h('div', { className: 'tiny muted' }, `工期 ${planText(requirement.testEstimateDays, requirement.testPlannedStartDate, requirement.testPlannedEndDate)}`),
               latestTest === null
                 ? h('div', { className: 'narep', style: { margin: 0 } }, h(DesignIcon, { name: 'shield' }), '还没有测试记录。QA 在测试会话里开始一轮后，这里显示结论和证据。')
                 : h('div', { className: 'spec-line' },
@@ -1478,25 +1650,61 @@
                     testRuns.length > 1 ? h('div', { className: 'spec-item' }, h('b', null, '测试轮次：'), `${testRuns.length} 轮`) : null,
                   ),
             ],
+            actions: [planButton('test', undefined, requirement.testerId, 'plan-test')].filter(Boolean),
           }) : null,
         ),
+        // 认领面板：发布后，各端在这里自己接活；填不填工期都行，之后能改。
+        published && claimable
+          ? h('div', { className: 'claim-entry' },
+              h('div', { className: 'ce-head' },
+                h(DesignIcon, { name: 'user' }),
+                h('b', null, '还没人认领的部分'),
+                h('span', { className: 'tiny muted' }, '各端自己认领，产品不预先分配'),
+              ),
+              h('div', { className: 'ce-body' },
+                claimDesignOpen
+                  ? h('button', {
+                      className: 'ce-item',
+                      type: 'button',
+                      key: 'claim-design',
+                      onClick: () => openPlan({ mode: 'claim', kind: 'design' }),
+                    }, h(DesignIcon, { name: 'package', size: 13 }), h('b', null, '认领设计'), h('span', { className: 'tiny muted' }, '填写预计工期，可留空'))
+                  : null,
+                ...claimPlatforms.map(platform => h('button', {
+                  className: 'ce-item',
+                  type: 'button',
+                  key: `claim-dev-${platform.id}`,
+                  onClick: () => openPlan({ mode: 'claim', kind: 'dev', platformId: platform.id }),
+                }, h(DesignIcon, { name: 'branch', size: 13 }), h('b', null, `认领 ${platform.shortName ?? platform.name} 开发`), h('span', { className: 'tiny muted' }, '填写预计工期，可留空'))),
+                claimTestOpen
+                  ? h('button', {
+                      className: 'ce-item',
+                      type: 'button',
+                      key: 'claim-test',
+                      onClick: () => openPlan({ mode: 'claim', kind: 'test' }),
+                    }, h(DesignIcon, { name: 'shield', size: 13 }), h('b', null, '认领测试'), h('span', { className: 'tiny muted' }, '不用等开发完成'))
+                  : null,
+              ),
+              claimDesignOpen || claimPlatforms.length > 0 || claimTestOpen
+                ? null
+                : h('div', { className: 'tiny muted', style: { padding: '0 14px 12px' } }, '剩余位置不在你的身份/端范围内。'),
+            )
+          : null,
         !published
           ? h('div', { className: 'narep', style: { marginTop: '12px' } },
-              h(DesignIcon, { name: 'file' }), '需求还没有发布；提交出第一版后，这里会出现设计、开发和测试卡片。')
+              h(DesignIcon, { name: 'file' }), '需求还没有发布；提交出第一版后，设计、开发、测试各自认领，卡片才会出现。')
           : null,
-        claimTarget !== null
-          ? h(ConfirmDialog, {
-              title: '认领这个任务？',
-              confirmLabel: '认领并开始',
-              busy: claimBusy,
-              onClose: () => { if (!claimBusy) setClaimTarget(null) },
-              onConfirm: confirmClaim,
-            },
-            h('p', null, `确认后「${claimTarget.label}」会落到你名下，卡片显示你的名字，并打开你在这条需求上的会话。`),
-            claimError !== ''
-              ? h('p', { className: 'pclaim-error' }, claimError)
-              : null,
-          )
+        planTarget !== null
+          ? h(WorkPlanDialog, {
+              title: planTarget.mode === 'claim' ? '认领并填工期' : '改工期',
+              target: planTarget,
+              requirement,
+              state,
+              busy: planBusy,
+              error: planError,
+              onSubmit: submitPlan,
+              onClose: closePlan,
+            })
           : null,
         resetDesignOpen
           ? h(ConfirmDialog, {
@@ -1533,22 +1741,21 @@
           requirement.ownerId === uid ||
           requirement.designerId === uid ||
           requirement.testerId === uid ||
-          (requirement.reviewerIds ?? []).includes(uid) ||
           (requirement.devTasks ?? []).some(task => task.assigneeId === uid) ||
           (requirement.sessions ?? []).some(session => session.createdBy === uid))
       }, [state, projectId, uid])
       const todoOf = (requirement) => {
         if (requirement.designerId === uid && requirement.designStatus === 'changes_requested') return { tone: 'block', glyph: '!', label: '设计被退回' }
         if (requirement.designerId === uid && !['delivered', 'not_needed'].includes(requirement.designStatus)) return { tone: 'warn', glyph: '◷', label: '设计待交付' }
-        if (requirement.testerId === uid && ['dev_done', 'testing'].includes(requirement.status)) return { tone: 'warn', glyph: '◷', label: '测试待完成' }
+        if ((requirement.devTasks ?? []).some(task => task.assigneeId === uid && task.status !== 'done')) return { tone: 'warn', glyph: '◷', label: '开发待完成' }
+        if (requirement.testerId === uid && !['test_passed', 'frozen', 'released', 'done'].includes(requirement.status)) return { tone: 'warn', glyph: '◷', label: '测试待完成' }
         if (requirement.testerId === uid && requirement.status === 'test_failed') return { tone: 'block', glyph: '!', label: '测试未通过' }
-        if ((requirement.reviewerIds ?? []).includes(uid) && requirement.status === 'pending_review') return { tone: 'warn', glyph: '◷', label: '待你评审' }
         if (requirement.ownerId === uid && requirement.status === 'draft') return { tone: 'idle', glyph: '○', label: '需求待提交' }
-        if (requirement.ownerId === uid && requirement.status === 'changes_requested') return { tone: 'block', glyph: '!', label: '需求被退回' }
+        if (requirement.ownerId === uid && requirement.status === 'published') return { tone: 'idle', glyph: '○', label: '等各端认领' }
         return null
       }
       const visible = mine.filter(requirement => {
-        if (filter === 'requirement') return requirement.ownerId === uid || (requirement.reviewerIds ?? []).includes(uid)
+        if (filter === 'requirement') return requirement.ownerId === uid
         if (filter === 'design') return requirement.designerId === uid
         if (filter === 'todo') return todoOf(requirement) !== null
         return true
@@ -1569,7 +1776,6 @@
         const roles = []
         if (requirement.ownerId === uid) roles.push('产品')
         if (requirement.designerId === uid) roles.push('设计')
-        if ((requirement.reviewerIds ?? []).includes(uid)) roles.push('评审')
         if ((requirement.devTasks ?? []).some(task => task.assigneeId === uid)) roles.push('开发')
         if (requirement.testerId === uid) roles.push('测试')
         return roles.length === 0 ? ['关注'] : roles
@@ -1590,7 +1796,7 @@
           h('div', { className: 'st' },
             h('div', { className: 'lab' }, h(DesignIcon, { name: 'clock' }), '待我处理'),
             h('div', { className: 'v' }, String(todo.length)),
-            h('div', { className: 'd' }, todo.length > 0 ? `待评审 ${todo.filter(item => item.status === 'pending_review').length} · 设计 ${todo.filter(item => item.designerId === uid).length}` : '都处理完了'),
+            h('div', { className: 'd' }, todo.length > 0 ? `设计 ${todo.filter(item => item.designerId === uid).length} · 开发 ${todo.filter(item => (item.devTasks ?? []).some(task => task.assigneeId === uid && task.status !== 'done')).length} · 测试 ${todo.filter(item => item.testerId === uid).length}` : '都处理完了'),
           ),
           h('div', { className: 'st' },
             h('div', { className: 'lab' }, h(DesignIcon, { name: 'target' }), '近 30 天完成'),
@@ -1600,7 +1806,7 @@
         ),
         h('div', { className: 'toolbar' },
           h('div', { className: 'seg' },
-            [['all', `全部 ${mine.length}`], ['requirement', `需求 ${mine.filter(item => item.ownerId === uid || (item.reviewerIds ?? []).includes(uid)).length}`], ['design', `设计任务 ${mine.filter(item => item.designerId === uid).length}`], ['todo', `待我处理 ${todo.length}`]].map(([key, label]) =>
+            [['all', `全部 ${mine.length}`], ['requirement', `需求 ${mine.filter(item => item.ownerId === uid).length}`], ['design', `设计任务 ${mine.filter(item => item.designerId === uid).length}`], ['todo', `待我处理 ${todo.length}`]].map(([key, label]) =>
               h('button', { key, type: 'button', className: filter === key ? 'active' : '', onClick: () => onFilter(key) }, label)),
           ),
           h('div', { className: 'spacer' }),

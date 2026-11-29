@@ -145,7 +145,6 @@ pub fn iterations() -> Vec<Iteration> {
             start_date: "2026-11-02".into(),
             end_date: "2026-11-29".into(),
             owner_id: Some("zhangsan".into()),
-            reviewer_ids: vec!["zhangsan".into()],
             archived: false,
             closed_at: None,
             created_at: "2026-11-01T09:00:00.000Z".into(),
@@ -161,7 +160,6 @@ pub fn iterations() -> Vec<Iteration> {
             start_date: "2026-12-01".into(),
             end_date: "2026-12-31".into(),
             owner_id: Some("zhangsan".into()),
-            reviewer_ids: vec!["zhangsan".into(), "admin".into()],
             archived: false,
             closed_at: None,
             created_at: "2026-11-21T08:00:00.000Z".into(),
@@ -184,15 +182,20 @@ fn base_requirement(id: &str, code: &str, title: &str, iteration_id: &str) -> Re
         in_scope: false,
         versions: vec![],
         design_versions: vec![],
-        reviews: vec![],
-        reviewer_ids: vec![],
         scope_changes: vec![],
         sessions: vec![],
         primary_session_id: None,
         planned_start_date: None,
         planned_end_date: None,
-        scheduled_at: None,
-        scheduled_by: None,
+        published_at: None,
+        design_claimed_at: None,
+        design_estimate_days: None,
+        design_planned_start_date: None,
+        design_planned_end_date: None,
+        test_claimed_at: None,
+        test_estimate_days: None,
+        test_planned_start_date: None,
+        test_planned_end_date: None,
         design_delivered_at: None,
         design_updated_at: None,
         dev_tasks: vec![],
@@ -228,17 +231,6 @@ fn design_version(version: u32, summary: &str, at: &str) -> DesignVersion {
     }
 }
 
-fn review(decision: &str, comment: &str, at: &str, by: &str) -> Review {
-    Review {
-        id: format!("review-{}", uuid::Uuid::new_v4()),
-        version: 1,
-        decision: decision.into(),
-        comment: comment.into(),
-        at: at.into(),
-        by: by.into(),
-    }
-}
-
 fn dev_task(
     platform_id: &str,
     assignee: Option<&str>,
@@ -253,10 +245,13 @@ fn dev_task(
         status: status.into(),
         started_at: started_at.map(String::from),
         finished_at: finished_at.map(String::from),
-        estimate_days: None,
+        claimed_at: started_at
+            .or(finished_at)
+            .map(String::from)
+            .or_else(|| Some("2026-11-16T09:00:00.000Z".into())),
+        estimate_days: Some(2.0),
         planned_start_date: None,
         planned_end_date: None,
-        depends_on: Vec::new(),
         actual_days: None,
         blocked_reason: None,
         branch: if status == DEV_DONE {
@@ -331,8 +326,6 @@ pub fn requirements() -> Vec<Requirement> {
     r1.design_updated_at = Some("2026-11-21T09:10:00.000Z".into());
     r1.planned_start_date = Some("2026-11-18".into());
     r1.planned_end_date = Some("2026-11-24".into());
-    r1.scheduled_at = Some("2026-11-17T10:00:00.000Z".into());
-    r1.scheduled_by = Some("zhangsan".into());
     r1.dev_tasks = vec![
         dev_task(
             "trade-server",
@@ -357,12 +350,6 @@ pub fn requirements() -> Vec<Requirement> {
         ),
         dev_task("ios", Some("zhoujiu"), DEV_ASSIGNED, None, None),
     ];
-    r1.reviews = vec![review(
-        "approved",
-        "范围清晰，按计划进入开发",
-        "2026-11-17T09:30:00.000Z",
-        "zhangsan",
-    )];
     out.push(r1);
 
     let mut r2 = base_requirement(
@@ -371,7 +358,7 @@ pub fn requirements() -> Vec<Requirement> {
         "积分规则说明页",
         "iteration-2026-s11",
     );
-    r2.status = STATUS_PENDING_REVIEW.into();
+    r2.status = STATUS_PUBLISHED.into();
     r2.design_status = DESIGN_NONE.into();
     r2.platform_ids = vec!["goods-server".into(), "web".into()];
     r2.versions = vec![version(
@@ -405,8 +392,6 @@ pub fn requirements() -> Vec<Requirement> {
     r3.design_delivered_at = Some("2026-11-15T11:05:00.000Z".into());
     r3.planned_start_date = Some("2026-11-16".into());
     r3.planned_end_date = Some("2026-11-22".into());
-    r3.scheduled_at = Some("2026-11-15T13:00:00.000Z".into());
-    r3.scheduled_by = Some("zhangsan".into());
     r3.dev_tasks = vec![
         dev_task(
             "user-server",
@@ -447,7 +432,7 @@ pub fn requirements() -> Vec<Requirement> {
         "积分商城入口",
         "iteration-2026-s11",
     );
-    r4.status = STATUS_SCHEDULED.into();
+    r4.status = STATUS_PUBLISHED.into();
     r4.platform_ids = vec!["trade-server".into(), "web".into()];
     r4.in_scope = true;
     r4.versions = vec![version(
@@ -457,14 +442,6 @@ pub fn requirements() -> Vec<Requirement> {
     )];
     r4.planned_start_date = Some("2026-11-24".into());
     r4.planned_end_date = Some("2026-11-28".into());
-    r4.scheduled_at = Some("2026-11-21T09:05:00.000Z".into());
-    r4.scheduled_by = Some("zhangsan".into());
-    r4.reviews = vec![review(
-        "approved",
-        "入口位置与埋点补充后通过",
-        "2026-11-21T08:50:00.000Z",
-        "zhangsan",
-    )];
     r4.dev_tasks = vec![
         dev_task("trade-server", None, DEV_UNASSIGNED, None, None),
         dev_task("web", None, DEV_UNASSIGNED, None, None),
@@ -492,12 +469,6 @@ pub fn requirements() -> Vec<Requirement> {
         "2026-11-13T09:00:00.000Z",
     )];
     r5.design_delivered_at = Some("2026-11-13T09:00:00.000Z".into());
-    r5.reviews = vec![review(
-        "approved",
-        "方案通过，但本期资源不足先暂缓",
-        "2026-11-14T02:00:00.000Z",
-        "zhangsan",
-    )];
     r5.scope_changes = vec![ScopeChange {
         at: "2026-11-20T08:00:00.000Z".into(),
         by: "zhangsan".into(),
@@ -542,8 +513,6 @@ pub fn requirements() -> Vec<Requirement> {
     r7.design_delivered_at = Some("2026-11-18T03:00:00.000Z".into());
     r7.planned_start_date = Some("2026-11-19".into());
     r7.planned_end_date = Some("2026-11-22".into());
-    r7.scheduled_at = Some("2026-11-18T08:00:00.000Z".into());
-    r7.scheduled_by = Some("zhangsan".into());
     r7.dev_tasks = vec![
         dev_task(
             "trade-server",
@@ -600,8 +569,6 @@ pub fn requirements() -> Vec<Requirement> {
     r8.design_delivered_at = Some("2026-11-10T05:00:00.000Z".into());
     r8.planned_start_date = Some("2026-11-10".into());
     r8.planned_end_date = Some("2026-11-14".into());
-    r8.scheduled_at = Some("2026-11-09T08:00:00.000Z".into());
-    r8.scheduled_by = Some("zhangsan".into());
     r8.dev_tasks = vec![
         dev_task(
             "trade-server",
@@ -654,19 +621,12 @@ pub fn requirements() -> Vec<Requirement> {
         "双十二会场",
         "iteration-2026-s12",
     );
-    r9.status = STATUS_PENDING_REVIEW.into();
+    r9.status = STATUS_PUBLISHED.into();
     r9.platform_ids = vec!["trade-server".into(), "web".into(), "ios".into()];
     r9.versions = vec![version(
         1,
         "双十二会场结构、互动玩法与承接链路",
         "2026-11-21T09:20:00.000Z",
-    )];
-    r9.reviewer_ids = vec!["zhangsan".into(), "admin".into()];
-    r9.reviews = vec![review(
-        "approved",
-        "会场结构没问题，等待管理员确认资源",
-        "2026-11-21T10:00:00.000Z",
-        "zhangsan",
     )];
     r9.created_at = "2026-11-21T09:20:00.000Z".into();
     r9.updated_at = "2026-11-21T10:00:00.000Z".into();
@@ -677,21 +637,19 @@ pub fn requirements() -> Vec<Requirement> {
 
 fn skill_content(name: &str) -> &'static str {
     match name {
-        "req-submit" => "# 提交需求 / 提交变更\n\n1. 确认需求编号和状态；待评审中再提交会生成新版本（v2、v3…）。\n2. 先给出设计 / 开发 / 测试分工建议并让用户选择；用户说不指定就留空。\n3. 调用 `workbench_submit_requirement` 提交并写摘要，`assignments` 只放用户明确选的人。\n4. 只汇报工具返回的状态、版本号和分工。",
-        "req-review" => "# 评审需求\n\n1. 确认需求为待评审。\n2. 向用户确认通过或退回。\n3. 调用 `workbench_review_requirement`。\n4. 多评审人时，全部通过才进入已通过。",
-        "req-schedule" => "# 需求排期\n\n1. 确认需求已通过且在本期。\n2. 确认开始/结束日期。\n3. 调用 `workbench_schedule_requirement`。",
+        "req-submit" => "# 发布需求 / 发布变更\n\n1. 确认需求编号和状态；已发布后再发布会生成新版本（v2、v3…），不清掉已有认领。\n2. 不要问「涉及哪些端」「指派给谁」「要不要设计」：发布后由设计、各端开发、测试自己认领。\n3. 调用 `workbench_submit_requirement` 发布并写摘要。\n4. 只汇报工具返回的状态、版本号；不要替别人安排分工。",
+        "req-plan" => "# 调整工期\n\n1. 确认要改的是设计 / 某端开发 / 测试。\n2. 调用 `workbench_update_work_plan`，传 kind 和 estimateDays（或 endDate，人天优先）；清空传 clearEstimate。\n3. 排期由服务端按同一人串行、不同人并行自动重算。",
         "req-scope" => "# 范围调整\n\n1. 确认纳入还是移出以及原因。\n2. 调用 `workbench_scope_requirement`。\n3. 范围变更会记录历史。",
-        "req-reviewers" => "# 设置会签人\n\n1. 只在待评审阶段设置。\n2. 调用 `workbench_set_reviewers`，传用户 id 列表。\n3. 所有人通过才算评审通过。",
         "req-move" => "# 跨迭代移动\n\n1. 确认目标和原因。\n2. 调用 `workbench_move_requirement`，服务端会按目标迭代重新编号。",
-        "iteration-plan" => "# 迭代排期\n\n调用 `workbench_iteration_status` 概览，再逐条评审、排期、调整范围。",
-        "iteration-edit" => "# 迭代管理\n\n调用 `workbench_iteration_update` 修改名称、状态、日期或会签人；结束后提醒归档。",
-        "design-claim" => "# 认领设计\n\n调用 `workbench_claim_design`；已有其他设计负责人时会被拒绝。",
-        "design-start" => "# 开始设计\n\n1. 调用 `workbench_design_context` 读取需求、设计状态和已有文件。\n2. 调用 `workbench_claim_design` 认领设计（已有其他设计负责人时会被拒绝）。\n3. 在需求文件夹里产出 HTML 设计稿并预览自查。",
+        "iteration-plan" => "# 迭代排期概览\n\n调用 `workbench_iteration_status` 看无人认领、工期待定和自动排期；需要改工期时用 `workbench_update_work_plan`。",
+        "iteration-edit" => "# 迭代管理\n\n调用 `workbench_iteration_update` 修改名称、阶段、状态或日期；改开始日期会让已认领的工期重新排。结束后提醒归档。",
+        "design-claim" => "# 认领设计\n\n调用 `workbench_claim_design`，可同时传 estimateDays 或 endDate；已有其他设计负责人时会被拒绝。",
+        "design-start" => "# 开始设计\n\n1. 调用 `workbench_design_context` 读取需求、设计状态和已有文件。\n2. 调用 `workbench_claim_design` 认领设计并报工期（已有其他设计负责人时会被拒绝）。\n3. 在需求文件夹里产出 HTML 设计稿并预览自查。",
         "design-deliver" => "# 交付设计\n\n1. 确认需求文件夹和设计文件。\n2. 调用 `workbench_deliver_design`。\n3. 开发开始后交付会标记设计已更新。",
-        "dev-assign" => "# 指派开发\n\n调用 `workbench_dev_action`，action 传 assign，并给出 platformId 和 assigneeId；开发负责人也可以用 action 为 claim 自行认领。",
+        "dev-claim" => "# 认领开发\n\n调用 `workbench_dev_action`，action 传 claim 并给出 platformId，可同时传 estimateDays 或 endDate；认领哪个端，哪个端才进入需求范围。",
         "dev-start" => "# 开始开发\n\n调用 `workbench_dev_action`，action 传 start 并给出 platformId；服务端记录真实开发开始时间，用于判断晚到设计。",
         "dev-finish" => "# 完成开发\n\n调用 `workbench_dev_action`，action 传 finish 并给出 platformId，note 写改动说明。配置了 GitLab 时会创建分支和合并请求；没配置时只记录完成。全部平台完成后需求进入待测试。",
-        "test-verify" => "# 测试验证\n\n1. 调用 `workbench_test_action`，action 传 claim 认领测试，再传 start 开始测试。\n2. 通过用 action 为 pass；不通过用 action 为 fail，note 写明失败原因，bugUrl 填缺陷链接。",
+        "test-verify" => "# 测试验证\n\n1. 调用 `workbench_test_action`，action 传 claim 认领测试（可传 estimateDays / endDate），再传 start 开始测试；不必等开发完成。\n2. 通过用 action 为 pass；不通过用 action 为 fail，note 写明失败原因，bugUrl 填缺陷链接。",
         "release-freeze" => "# 冻结与发布\n\n调用 `workbench_release_action`：测试通过后 action 传 freeze；发布时传 release 并给出 version。",
         _ => "# 技能\n\n按描述执行。",
     }
@@ -740,31 +698,15 @@ pub fn skills() -> Vec<Skill> {
     let mut out = vec![
         seed_skill(
             "req-submit",
-            "提交需求并进入待评审",
+            "发布需求，进入已发布等各端认领",
             vec!["product", "lead", "admin"],
             "global",
             "active",
             Some("approved"),
         ),
         seed_skill(
-            "req-review",
-            "评审需求，支持多人会签",
-            vec!["lead", "admin"],
-            "global",
-            "active",
-            Some("approved"),
-        ),
-        seed_skill(
-            "req-reviewers",
-            "设置需求会签人",
-            vec!["lead", "admin"],
-            "global",
-            "active",
-            Some("approved"),
-        ),
-        seed_skill(
-            "req-schedule",
-            "给需求排期",
+            "req-plan",
+            "调整设计 / 开发 / 测试的预计工期",
             vec!["lead", "admin"],
             "global",
             "active",
@@ -827,9 +769,9 @@ pub fn skills() -> Vec<Skill> {
             Some("approved"),
         ),
         seed_skill(
-            "dev-assign",
-            "按平台指派开发负责人",
-            vec!["lead", "admin"],
+            "dev-claim",
+            "按平台认领开发并报工期",
+            vec!["dev", "lead", "admin"],
             "global",
             "active",
             Some("approved"),
@@ -892,21 +834,21 @@ pub fn notifications() -> Vec<NotificationSeed> {
     // user_id, at, kind, requirement_id, title, body, read
     vec![
         (
-            "zhangsan".into(),
+            "wangwu".into(),
             "2026-11-21T10:00:00.000Z".into(),
-            "review_requested".into(),
+            "requirement.published".into(),
             Some("req-seed-s12-001".into()),
-            "S12-001 等待你评审".into(),
-            "双十二会场：你已通过，仍有 1 位会签人待确认。".into(),
+            "S12-001 已发布，可认领".into(),
+            "双十二会场：设计、各端开发、测试都可以自己认领并填工期。".into(),
             false,
         ),
         (
-            "admin".into(),
+            "lisi".into(),
             "2026-11-21T10:00:00.000Z".into(),
-            "review_requested".into(),
+            "requirement.published".into(),
             Some("req-seed-s12-001".into()),
-            "S12-001 等待你评审".into(),
-            "双十二会场需要你完成会签。".into(),
+            "S12-001 已发布，可认领".into(),
+            "双十二会场：认领你负责的端并填写预计工期。".into(),
             false,
         ),
         (
@@ -943,17 +885,10 @@ pub fn events_seed() -> Vec<EventSeed> {
     vec![
         (
             Some("lisi".into()),
-            "requirement.submitted".into(),
+            "requirement.published".into(),
             Some("req-seed-s12-001".into()),
             Some("iteration-2026-s12".into()),
             json!({"code": "S12-001", "version": 1}),
-        ),
-        (
-            Some("zhangsan".into()),
-            "requirement.reviewed".into(),
-            Some("req-seed-s12-001".into()),
-            Some("iteration-2026-s12".into()),
-            json!({"decision": "approved", "waiting": 1}),
         ),
         (
             Some("qianqi".into()),
@@ -972,23 +907,24 @@ mod tests {
     /// host 插件（index.js）实际注册的工作台工具。技能文本里只能引用这些名字，
     /// 否则模型会去调一个不存在的工具。改工具名时这里要一起改。
     const KNOWN_TOOLS: &[&str] = &[
-        "workbench_assignment_options",
         "workbench_claim_design",
         "workbench_deliver_design",
         "workbench_design_context",
         "workbench_dev_action",
+        "workbench_experience",
+        "workbench_gitlab_retry",
         "workbench_iteration_status",
         "workbench_iteration_update",
         "workbench_move_requirement",
+        "workbench_overview",
         "workbench_release_action",
         "workbench_requirement_status",
-        "workbench_review_requirement",
-        "workbench_schedule_requirement",
         "workbench_scope_requirement",
-        "workbench_set_reviewers",
         "workbench_submit_requirement",
         "workbench_test_action",
         "workbench_update_document",
+        "workbench_update_work_plan",
+        "workbench_version_diff",
     ];
 
     #[test]

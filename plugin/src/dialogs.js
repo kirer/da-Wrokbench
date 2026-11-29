@@ -259,22 +259,15 @@
       const [status, setStatus] = useState(iteration.status ?? 'planning')
       const [startDate, setStartDate] = useState(iteration.startDate ?? '')
       const [endDate, setEndDate] = useState(iteration.endDate ?? '')
-      const [reviewerIds, setReviewerIds] = useState(() => Array.isArray(iteration.reviewerIds) ? iteration.reviewerIds : [])
       const [confirmArchive, setConfirmArchive] = useState(false)
       const [busy, setBusy] = useState('')
       const modal = useModalBehavior(onClose, busy === '')
-      const candidates = (state.users ?? []).filter(user => (
-        user.active !== false && (user.roles ?? []).some(role => ['lead', 'product', 'admin'].includes(role))
-      ))
-      const toggleReviewer = (id) => {
-        setReviewerIds(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id])
-      }
       const save = async (patch = {}) => {
         setBusy('save')
         try {
           await api(`iterations/${encodeURIComponent(iteration.id)}`, {
             method: 'POST',
-            body: JSON.stringify({ name: name.trim(), phase: phase.trim(), status, startDate, endDate, reviewerIds, ...patch }),
+            body: JSON.stringify({ name: name.trim(), phase: phase.trim(), status, startDate, endDate, ...patch }),
           })
           await onReload()
           onToast('迭代已更新', false)
@@ -304,7 +297,7 @@
           h('p', null, '归档只从切换列表隐藏，历史需求和会话仍保留。'),
           h('div', { style: { display: 'grid', gap: '8px' } },
             h('input', { className: 'dsh-wb-input', value: name, placeholder: '迭代名称', maxLength: 80, onChange: (event) => setName(event.target.value) }),
-            h('input', { className: 'dsh-wb-input', value: phase, placeholder: '阶段，例如 需求评审', maxLength: 80, onChange: (event) => setPhase(event.target.value) }),
+            h('input', { className: 'dsh-wb-input', value: phase, placeholder: '阶段，例如 需求 / 开发', maxLength: 80, onChange: (event) => setPhase(event.target.value) }),
             h('select', { className: 'dsh-wb-select', value: status, onChange: (event) => setStatus(event.target.value) },
               Object.entries(ITERATION_STATUS_LABELS).map(([value, label]) => h('option', { key: value, value }, label)),
             ),
@@ -312,26 +305,10 @@
               h('input', { className: 'dsh-wb-input', type: 'date', value: startDate, onChange: (event) => setStartDate(event.target.value) }),
               h('input', { className: 'dsh-wb-input', type: 'date', value: endDate, onChange: (event) => setEndDate(event.target.value) }),
             ),
-            h('div', { className: 'dsh-wb-reviewer-picker' },
-              h('div', { className: 'dsh-wb-reviewer-picker-head' },
-                h('span', null, '默认会签人'),
-                h('span', { className: 'dsh-wb-count' }, reviewerIds.length === 0 ? '单人评审' : `${reviewerIds.length} 人`),
-              ),
-              h('div', { className: 'dsh-wb-reviewer-options' },
-                candidates.map(user => h('label', { key: user.id, className: 'dsh-wb-reviewer-option' },
-                  h('input', {
-                    type: 'checkbox',
-                    checked: reviewerIds.includes(user.id),
-                    onChange: () => toggleReviewer(user.id),
-                  }),
-                  user.name,
-                )),
-              ),
-              h('div', { className: 'dsh-wb-reviewer-hint' }, '新需求会默认带这些会签人；全部通过才算评审通过。'),
-            ),
+            h('div', { className: 'dsh-wb-note' }, '自动排期从迭代开始日起算；改开始日期会让所有已认领的工期重新排。'),
           ),
           confirmArchive
-            ? h('div', { className: 'dsh-wb-note', style: { color: 'var(--dsw-alias-state-warn-label,#8a5a00)', marginTop: '8px' } }, '确认归档后：该迭代从「切换列表」隐藏；进行中的需求与会话保留，但不再显示在当前列表；已提交的评审/排期记录不受影响。')
+            ? h('div', { className: 'dsh-wb-note', style: { color: 'var(--dsw-alias-state-warn-label,#8a5a00)', marginTop: '8px' } }, '确认归档后：该迭代从「切换列表」隐藏；进行中的需求与会话保留，但不再显示在当前列表。')
             : null,
           h('div', { className: 'dsh-wb-dialog-actions' },
             iteration.archived === true
@@ -353,8 +330,8 @@
     // 需求页的会话都按同一套流程创建：迭代目录 → DSH 工作区 → 会话 →
     // 标题 → 服务端会话记录。进入需求页时按身份自动调用；引导信息由会话开场白给出。
     async function createRequirementSession(ctx, state, requirement, type) {
-      const sessionRoot = String(state?.iterationDir ?? state?.baseDir ?? '').replace(/\/+$/, '')
-      const baseDir = String(state?.baseDir ?? '').replace(/\/+$/, '')
+      const sessionRoot = String(state?.iterationDir ?? state?.baseDir ?? '').replace(/[\\/]+$/, '')
+      const baseDir = String(state?.baseDir ?? '').replace(/[\\/]+$/, '')
       if (sessionRoot === '') throw new Error('还没有可用的迭代目录')
       const split = splitDirectory(sessionRoot)
       if (sessionRoot !== baseDir && split !== null) await ensureChildDirectory(split.parent, split.name)

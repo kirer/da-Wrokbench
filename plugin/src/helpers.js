@@ -47,17 +47,16 @@
     function phaseChipTone(label) {
       if (label === '已封板') return 'done'
       if (label === '规划中') return 'idle'
-      if (label === '评审') return 'warn'
+      if (label === '待认领') return 'warn'
       return 'prog'
     }
 
-    const SESSION_TYPE_LABELS = { requirement: '需求', design: '设计', review: '评审', dev: '开发', test: '测试' }
+    const SESSION_TYPE_LABELS = { requirement: '需求', design: '设计', review: '需求', dev: '开发', test: '测试' }
     const ITERATION_STATUS_LABELS = { planning: '规划中', in_progress: '进行中', done: '已结束' }
     const DEV_STATUS_LABELS = { unassigned: '未指派', assigned: '已指派', in_progress: '开发中', done: '已完成' }
     const TEST_STATUS_LABELS = { running: '测试中', passed: '通过', failed: '不通过' }
     const SKILL_STATUS_LABELS = { active: '已启用', pending_review: '待审核', changes_requested: '已退回', archived: '已归档' }
     const SKILL_SCOPE_LABELS = { global: '团队技能', personal: '个人技能' }
-    const REVIEW_DECISION_LABELS = { approved: '通过', rejected: '退回' }
 
     function sessionTypeLabel(type) {
       return SESSION_TYPE_LABELS[type] ?? '需求'
@@ -97,6 +96,37 @@
       return Number.isNaN(date.getTime()) ? '' : monthKey(date)
     }
 
+    // 计划日期是纯日期（YYYY-MM-DD）。统一在本地中午解析，避免时区把日期挪一天；
+    // 迭代坐标、工期天数都用这一套，和服务器按日历日排期的口径一致。
+    function parseDay(value) {
+      const text = String(value ?? '').trim()
+      if (text === '') return null
+      const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(text)
+      if (match !== null) return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 12)
+      const time = Date.parse(text)
+      return Number.isNaN(time) ? null : new Date(time)
+    }
+
+    function fmtDay(value) {
+      const date = value instanceof Date ? value : parseDay(value)
+      if (date === null || Number.isNaN(date.getTime())) return '待定'
+      return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+    }
+
+    function addDays(date, days) {
+      const next = new Date(date.getTime())
+      next.setDate(next.getDate() + days)
+      return next
+    }
+
+    // 日历日差：end - start（同一天为 0）。
+    function daysBetween(start, end) {
+      if (start === null || end === null) return 0
+      const a = new Date(start.getFullYear(), start.getMonth(), start.getDate()).getTime()
+      const b = new Date(end.getFullYear(), end.getMonth(), end.getDate()).getTime()
+      return Math.round((b - a) / 86400000)
+    }
+
     function slugTitle(title) {
       return String(title).replace(/[\\/:*?"<>|]/g, '-').replace(/\s+/g, ' ').trim().slice(0, 48)
     }
@@ -112,8 +142,10 @@
     }
 
     function splitDirectory(dirPath) {
-      const normalized = String(dirPath ?? '').replace(/\/+$/, '')
-      const cut = normalized.lastIndexOf('/')
+      // Windows 路径是反斜杠；只按 '/' 切会把 C:\...\DSH-Workbench\2026-S12
+      // 当成没有父目录，跳过了下面的建目录，DSH 再 create workspace 就报 ENOENT。
+      const normalized = String(dirPath ?? '').replace(/[\\/]+$/, '')
+      const cut = Math.max(normalized.lastIndexOf('/'), normalized.lastIndexOf('\\'))
       if (cut <= 0 || cut === normalized.length - 1) return null
       return { parent: normalized.slice(0, cut), name: normalized.slice(cut + 1) }
     }
@@ -137,8 +169,8 @@
     }
 
     async function finishRequirementCreation(ctx, requirement, state, brief = '') {
-      const iterationDir = String(state.iterationDir ?? state.baseDir).replace(/\/+$/, '')
-      const baseDir = String(state.baseDir ?? '').replace(/\/+$/, '')
+      const iterationDir = String(state.iterationDir ?? state.baseDir).replace(/[\\/]+$/, '')
+      const baseDir = String(state.baseDir ?? '').replace(/[\\/]+$/, '')
       // 会话落在迭代目录下，标题就是需求名称；需求自己的原型/设计资料目录由右栏按需创建。
       const ensured = iterationDir === baseDir
         ? { workspaceId: null, folderPath: baseDir }

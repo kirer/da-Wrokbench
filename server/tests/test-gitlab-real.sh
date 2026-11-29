@@ -67,12 +67,8 @@ expect 200 -X POST "$BASE/requirements/$REQ_ID/bind" -H "$(auth "$T_LISI")" \
   -H 'content-type: application/json' -d "{\"sessionRecordId\":\"$SESSION\"}"
 expect 200 -X POST "$BASE/requirements/$REQ_ID/submit" -H "$(auth "$T_LISI")" \
   -H 'content-type: application/json' -d '{"summary":"真实 GitLab 验证"}'
-expect 200 -X POST "$BASE/requirements/$REQ_ID/review" -H "$(auth "$T_ZS")" \
-  -H 'content-type: application/json' -d '{"decision":"approve","comment":"真实 GitLab 验证"}'
-expect 200 -X POST "$BASE/requirements/$REQ_ID/schedule" -H "$(auth "$T_ZS")" \
-  -H 'content-type: application/json' -d '{"startDate":"2026-11-23","endDate":"2026-11-28"}'
-expect 200 -X POST "$BASE/requirements/$REQ_ID/dev-assign" -H "$(auth "$T_ZS")" \
-  -H 'content-type: application/json' -d "{\"platformId\":\"$PLATFORM_ID\",\"assigneeId\":\"zhaoliu\"}"
+expect 200 -X POST "$BASE/requirements/$REQ_ID/dev-claim" -H "$(auth "$T_DEV")" \
+  -H 'content-type: application/json' -d "{\"platformId\":\"$PLATFORM_ID\",\"estimateDays\":3}"
 expect 200 -X POST "$BASE/requirements/$REQ_ID/dev-start" -H "$(auth "$T_DEV")" \
   -H 'content-type: application/json' -d "{\"platformId\":\"$PLATFORM_ID\"}"
 BRANCH="$(jq -r --arg p "$PLATFORM_ID" '.requirement.devTasks[] | select(.platformId==$p) | .branch // empty' "$BODY_FILE")"
