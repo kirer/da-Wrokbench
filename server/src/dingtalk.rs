@@ -15,6 +15,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{channel, Sender};
 use tokio::sync::Semaphore;
 
+pub(crate) fn clean_opt_str(value: Option<String>) -> Option<String> {
+    value
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+}
+
 #[derive(Debug, Clone)]
 pub struct OrgUser {
     pub userid: String,
@@ -106,10 +112,15 @@ fn missing_credentials() -> ApiError {
 }
 
 static TOKEN_CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
-static NOTIFIER: OnceLock<Sender<WorkNotice>> = OnceLock::new();
 
 fn cache() -> &'static Mutex<Option<(String, Instant)>> {
     TOKEN_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn invalidate_token_cache() {
+    if let Ok(mut guard) = cache().lock() {
+        *guard = None;
+    }
 }
 
 pub async fn app_token(config: &Config) -> Result<String, ApiError> {
@@ -237,37 +248,39 @@ pub async fn fetch_org(config: &Config) -> Result<(Vec<i64>, Vec<OrgUser>), ApiE
     }
 
     let mut users: HashMap<String, OrgUser> = HashMap::new();
-    // 部门数量多时逐个串行拉取成员非常慢；用信号量限制并发（默认 6）并行拉取。
+    // 部门数量多时逐个串行拉取成员非常慢；用信号量限制并发（默认 6）并行拉取，
+    // JoinSet 任一任务早退时 drop 会自动 abort 其余未完成任务。
     let dep_base = config.dingtalk_api_base.clone();
     let semaphore = std::sync::Arc::new(Semaphore::new(6));
-    let mut handles = Vec::new();
+    let mut set = tokio::task::JoinSet::new();
     for dept_id in departments.clone() {
         let permit = semaphore.clone();
         let client = client.clone();
         let base = dep_base.clone();
         let token = token.clone();
-        handles.push(tokio::spawn(async move {
+        set.spawn(async move {
             let _permit = permit.acquire_owned().await.ok();
             fetch_department_users(&client, &base, &token, dept_id).await
-        }));
+        });
     }
-    for handle in handles {
-        let raws = match handle.await {
+    while let Some(joined) = set.join_next().await {
+        let raws = match joined {
             Ok(Ok(list)) => list,
             Ok(Err(error)) => return Err(error),
             Err(error) => return Err(bad_gateway(format!("钉钉成员列表任务失败：{error}"))),
         };
         for raw in raws {
-            if raw.userid.is_empty() {
+            let userid = raw.userid.trim().to_string();
+            if userid.is_empty() {
                 continue;
             }
-            users.entry(raw.userid.clone()).or_insert_with(|| OrgUser {
-                userid: raw.userid,
-                unionid: raw.unionid,
-                name: raw.name,
-                mobile: raw.mobile,
-                avatar: raw.avatar,
-                title: raw.title,
+            users.entry(userid.clone()).or_insert_with(|| OrgUser {
+                userid,
+                unionid: clean_opt_str(raw.unionid),
+                name: raw.name.trim().to_string(),
+                mobile: clean_opt_str(raw.mobile),
+                avatar: clean_opt_str(raw.avatar),
+                title: clean_opt_str(raw.title),
                 department_ids: raw.dept_id_list.iter().map(|id| id.to_string()).collect(),
                 active: raw.active,
             });
@@ -370,23 +383,61 @@ pub async fn send_work_notice(config: &Config, notice: &WorkNotice) -> Result<()
     Ok(())
 }
 
-/// 启动工作通知消费者。只在显式开启 DINGTALK_WORK_NOTIFY 且配置 AgentId 时调用。
-pub fn init_notifier(config: std::sync::Arc<Config>) {
-    // 有界队列：钉钉慢或挂掉时最多积压 N 条，超出丢弃并告警，避免内存无限增长。
-    let (tx, mut rx) = channel::<WorkNotice>(1024);
-    if NOTIFIER.set(tx).is_err() {
-        return;
-    }
-    tokio::spawn(async move {
-        // sender 全部释放后 recv 会先返回剩余缓冲消息、再返回 None，实现优雅排空。
-        while let Some(notice) = rx.recv().await {
-            send_with_retry(&config, &notice).await;
-        }
-        tracing::info!("钉钉工作通知队列已排空并退出");
-    });
+/// 受管的工作通知发送器：随 AppState 生命周期托管，优雅退出时关闭通道并排空队列。
+pub struct WorkNotifier {
+    sender: Mutex<Option<Sender<WorkNotice>>>,
+    worker: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-/// 发送失败按指数退避重试（最多 3 次），仍失败只告警、不阻塞队列。
+impl WorkNotifier {
+    pub fn new(config: std::sync::Arc<Config>) -> Self {
+        let (tx, mut rx) = channel::<WorkNotice>(1024);
+        let handle = tokio::spawn(async move {
+            while let Some(notice) = rx.recv().await {
+                send_with_retry(&config, &notice).await;
+            }
+            tracing::info!("钉钉工作通知队列已排空并退出");
+        });
+        Self {
+            sender: Mutex::new(Some(tx)),
+            worker: tokio::sync::Mutex::new(Some(handle)),
+        }
+    }
+
+    pub fn enqueue_all(&self, notices: Vec<WorkNotice>) {
+        if notices.is_empty() {
+            return;
+        }
+        let sender = match self.sender.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => None,
+        };
+        if let Some(tx) = sender {
+            for notice in notices {
+                if let Err(error) = tx.try_send(notice) {
+                    tracing::warn!("钉钉工作通知队列已满或已关闭，丢弃一条通知：{error}");
+                }
+            }
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        if let Ok(mut guard) = self.sender.lock() {
+            *guard = None;
+        }
+        let handle = self.worker.lock().await.take();
+        if let Some(handle) = handle {
+            if tokio::time::timeout(Duration::from_secs(10), handle)
+                .await
+                .is_err()
+            {
+                tracing::warn!("钉钉工作通知队列在 10s 内未完全排空，强制退出");
+            }
+        }
+    }
+}
+
+/// 发送失败按指数退避重试（最多 3 次），重试前清除 TOKEN_CACHE 防止使用已失效令牌。
 async fn send_with_retry(config: &Config, notice: &WorkNotice) {
     let mut attempt = 0u32;
     loop {
@@ -402,17 +453,54 @@ async fn send_with_retry(config: &Config, notice: &WorkNotice) {
                     );
                     return;
                 }
+                invalidate_token_cache();
                 tokio::time::sleep(Duration::from_millis(500 * 2u64.pow(attempt - 1))).await;
             }
         }
     }
 }
 
-pub fn enqueue(notice: WorkNotice) {
-    if let Some(sender) = NOTIFIER.get() {
-        // 队列满时不阻塞业务线程：丢弃并留痕，避免把工作台写入卡在钉钉上。
-        if let Err(error) = sender.try_send(notice) {
-            tracing::warn!("钉钉工作通知队列已满或已关闭，丢弃一条通知：{error}");
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_opt_str_rejects_empty_and_whitespace() {
+        assert_eq!(clean_opt_str(None), None);
+        assert_eq!(clean_opt_str(Some("".to_string())), None);
+        assert_eq!(clean_opt_str(Some("   \t\n ".to_string())), None);
+        assert_eq!(
+            clean_opt_str(Some("  union-123  ".to_string())),
+            Some("union-123".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn work_notifier_shutdown_drains_cleanly() {
+        let config = Config {
+            auth_provider: "mock".to_string(),
+            auth_secret: "test-secret".to_string(),
+            internal_token: "test-internal".to_string(),
+            public_url: None,
+            dingtalk_client_id: None,
+            dingtalk_client_secret: None,
+            dingtalk_agent_id: None,
+            dingtalk_work_notify: false,
+            dingtalk_api_base: "https://oapi.dingtalk.com".to_string(),
+            dingtalk_oauth_base: "https://api.dingtalk.com".to_string(),
+            dingtalk_default_roles: vec![],
+            dingtalk_sync_root_dept: 1,
+            dingtalk_disable_missing: false,
+            gitlab_base_url: None,
+            gitlab_token: None,
+            gitlab_webhook_secret: None,
+            gitlab_default_branch: "main".to_string(),
+            gitlab_branch_template: None,
+            publish_gate: false,
+            token_ttl_seconds: 3600,
+            allow_remote_internal: false,
+        };
+        let notifier = WorkNotifier::new(std::sync::Arc::new(config));
+        notifier.shutdown().await;
     }
 }

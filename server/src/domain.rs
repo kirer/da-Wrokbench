@@ -88,10 +88,6 @@ pub fn status_label(status: &str) -> &'static str {
         STATUS_DRAFT => "草稿",
         STATUS_CREATING => "创建中",
         STATUS_CREATE_FAILED => "创建失败",
-        STATUS_PENDING_REVIEW => "待评审",
-        STATUS_CHANGES_REQUESTED => "待修改",
-        STATUS_APPROVED => "已通过",
-        STATUS_SCHEDULED => "已排期",
         STATUS_BACKLOG => "已暂缓",
         STATUS_PUBLISHED => "已发布",
         STATUS_IN_PROGRESS => "开发中",
@@ -156,6 +152,7 @@ fn active_platforms(snap: &Snapshot) -> Vec<&Platform> {
         .collect()
 }
 
+#[cfg(test)]
 pub fn default_platform_ids(snap: &Snapshot, actor: &User) -> Vec<String> {
     let active = active_platforms(snap);
     let active_ids: HashSet<&str> = active.iter().map(|platform| platform.id.as_str()).collect();
@@ -465,34 +462,6 @@ pub fn update_project(
     Ok(project)
 }
 
-/// 切换当前项目：顺手把不属于该项目的当前迭代清掉，避免“项目 A 下选中项目 B 的迭代”。
-pub fn select_project(snap: &mut Snapshot, actor: &User, id: &str) -> Result<Project, ApiError> {
-    let project = snap
-        .projects
-        .iter()
-        .find(|project| project.id == id && !project.archived)
-        .cloned()
-        .ok_or_else(|| ApiError::not_found("项目不存在或已归档"))?;
-    // 以快照里的当前用户为准：令牌里的 current_iteration_id 是登录时的旧值。
-    let current_iteration_id = snap
-        .users
-        .iter()
-        .find(|user| user.id == actor.id)
-        .and_then(|user| user.current_iteration_id.clone());
-    let keep_iteration = current_iteration_id
-        .as_deref()
-        .and_then(|id| snap.iterations.iter().find(|iteration| iteration.id == id))
-        .map(|iteration| iteration.project_id.as_deref() == Some(project.id.as_str()))
-        .unwrap_or(false);
-    if let Some(user) = snap.users.iter_mut().find(|user| user.id == actor.id) {
-        user.current_project_id = Some(project.id.clone());
-        if !keep_iteration {
-            user.current_iteration_id = None;
-        }
-    }
-    Ok(project)
-}
-
 // ---------------------------------------------------------------------------
 // Iterations
 // ---------------------------------------------------------------------------
@@ -668,26 +637,6 @@ pub fn update_iteration(
         Some(&iteration.id),
         json!({"code": iteration.code, "status": iteration.status}),
     );
-    Ok(iteration)
-}
-
-pub fn select_iteration(
-    snap: &mut Snapshot,
-    actor: &User,
-    id: &str,
-) -> Result<Iteration, ApiError> {
-    let iteration = snap
-        .iterations
-        .iter()
-        .find(|iteration| iteration.id == id && !iteration.archived)
-        .cloned()
-        .ok_or_else(|| ApiError::not_found("迭代不存在或已归档"))?;
-    if let Some(user) = snap.users.iter_mut().find(|user| user.id == actor.id) {
-        user.current_iteration_id = Some(iteration.id.clone());
-        if iteration.project_id.is_some() {
-            user.current_project_id = iteration.project_id.clone();
-        }
-    }
     Ok(iteration)
 }
 
@@ -950,8 +899,9 @@ pub fn delete_requirement(
         .iter()
         .map(|artifact| artifact.id.clone())
         .collect();
-    snap.artifact_contents
+    snap.pending_artifact_writes
         .retain(|content| !artifact_ids.contains(&content.id));
+    snap.pending_artifact_deletes.extend(artifact_ids);
     snap.notifications.retain(|notification| {
         notification.requirement_id.as_deref() != Some(requirement.id.as_str())
     });
@@ -1842,8 +1792,10 @@ pub fn reset_design(
     snap.requirements[index]
         .artifacts
         .retain(|artifact| artifact.kind != "design");
-    snap.artifact_contents
+    snap.pending_artifact_writes
         .retain(|item| !design_artifact_ids.contains(&item.id));
+    snap.pending_artifact_deletes
+        .extend(design_artifact_ids.iter().cloned());
     snap.requirements[index].design_versions.clear();
     snap.requirements[index].designer_id = None;
     snap.requirements[index].design_status = DESIGN_UNCLAIMED.to_string();
@@ -1915,18 +1867,17 @@ fn check_dev_status(requirement: &Requirement, action: &str) -> Result<(), ApiEr
     )
 }
 
-/// 认领的统一前置条件：只管"能不能参与"，不管别人做到哪一步。
-/// 草稿/创建中看不到；冻结、已上线、完成、取消不再接受新认领。
+/// 认领的统一前置条件：白名单只放行已发布/进行中/待测/测试阶段；
+/// 草稿、创建中、backlog（未纳入本期范围）与终态均拒绝认领。
 fn check_claimable(requirement: &Requirement, action: &str) -> Result<(), ApiError> {
-    if matches!(
+    if !matches!(
         requirement.status.as_str(),
-        STATUS_CREATING
-            | STATUS_CREATE_FAILED
-            | STATUS_DRAFT
-            | STATUS_FROZEN
-            | STATUS_RELEASED
-            | STATUS_DONE
-            | STATUS_CANCELLED
+        STATUS_PUBLISHED
+            | STATUS_IN_PROGRESS
+            | STATUS_DEV_DONE
+            | STATUS_TESTING
+            | STATUS_TEST_FAILED
+            | STATUS_TEST_PASSED
     ) {
         return Err(ApiError::conflict(format!(
             "需求当前是「{}」，不能{action}",
@@ -2061,6 +2012,19 @@ pub fn dev_start(
     reference: &str,
     platform_id: &str,
 ) -> Result<Requirement, ApiError> {
+    if !actor.can_dev() {
+        return Err(ApiError::forbidden(format!(
+            "{} 没有开始开发的权限（需要开发/负责人/管理员身份）",
+            actor.name
+        )));
+    }
+    if !actor.can_plan() && !actor.owns_platform(platform_id) {
+        return Err(ApiError::forbidden(format!(
+            "{} 没有 {} 平台的开发权限",
+            actor.name,
+            platform_display_name(snap, platform_id)
+        )));
+    }
     let index = req_index(snap, reference, actor)?;
     check_claimable(&snap.requirements[index], "开始开发")?;
     if !snap
@@ -2198,6 +2162,22 @@ pub fn dev_finish(
             actor.name
         )));
     }
+    if let Some(days) = input.actual_days {
+        if !days.is_finite() || days <= 0.0 || days > 365.0 {
+            return Err(ApiError::bad("实际投入人天必须在 0 到 365 之间"));
+        }
+    }
+    let clean_blocked_reason = match input.blocked_reason.as_deref() {
+        Some(raw) => {
+            let trimmed = validate_long_text(raw, "阻塞原因", 1000)?;
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        None => None,
+    };
     let at = crate::now_iso();
     let code = snap.requirements[index].code.clone();
     let platform_id = input.platform_id.clone();
@@ -2217,15 +2197,13 @@ pub fn dev_finish(
             Some(((secs / 86400.0) * 10.0).round() / 10.0)
         });
         task.actual_days = input.actual_days.or(derived_days);
-        if let Some(reason) = input
-            .blocked_reason
-            .as_deref()
-            .map(str::trim)
-            .filter(|reason| !reason.is_empty())
-        {
-            task.blocked_reason = Some(reason.to_string());
+        if let Some(reason) = clean_blocked_reason {
+            task.blocked_reason = Some(reason);
         }
-        task.branch = Some(format!("feature/{}-{}", code.to_lowercase(), platform_id));
+        // 保留 dev_start 按 GITLAB_BRANCH_TEMPLATE 写入的自定义分支；仅在为空时兜底。
+        if task.branch.is_none() {
+            task.branch = Some(format!("feature/{}-{}", code.to_lowercase(), platform_id));
+        }
         if mock_integration {
             // 没有配置 GitLab 时才生成演示 MR/流水线；配置后必须等真实调用结果，
             // 否则一次失败的集成会留下“已成功”的假象。
@@ -2314,17 +2292,25 @@ pub fn dev_reopen(
             actor.name
         )));
     }
+    let now = crate::now_iso();
     if let Some(task) = snap.requirements[index].dev_task_mut(platform_id) {
         task.status = DEV_IN_PROGRESS.to_string();
         task.finished_at = None;
         task.pipeline_status = Some("running".to_string());
         if task.started_at.is_none() {
-            task.started_at = Some(crate::now_iso());
+            task.started_at = Some(now.clone());
+        }
+    }
+    if let Some(run) = snap.requirements[index].test_runs.last_mut() {
+        if run.status == "running" {
+            run.status = "aborted".to_string();
+            run.finished_at = Some(now.clone());
         }
     }
     snap.requirements[index].status = STATUS_IN_PROGRESS.to_string();
-    snap.requirements[index].updated_at = crate::now_iso();
+    snap.requirements[index].updated_at = now;
     let requirement = snap.requirements[index].clone();
+    let platform_name = platform_display_name(snap, platform_id);
     // 重开会把已完成的开发拉回进行中，产品和其他平台的开发都要知道。
     let mut reopen_targets: Vec<String> = vec![requirement.owner_id.clone()];
     reopen_targets.extend(
@@ -2341,7 +2327,7 @@ pub fn dev_reopen(
             "requirement.dev_reopened",
             Some(&requirement.id),
             &format!("{} 重开开发", requirement.code),
-            &format!("{} 把 {} 平台的开发重新打开了。", actor.name, platform_id),
+            &format!("{} 把 {} 平台的开发重新打开了。", actor.name, platform_name),
         );
     }
     snap.push_event(
@@ -2621,10 +2607,14 @@ fn finish_test(
     if snap.requirements[index].status != STATUS_TESTING {
         return Err(ApiError::conflict("需求不在测试中"));
     }
+    let is_tester = snap.requirements[index].tester_id.as_deref() == Some(actor.id.as_str());
     let at = crate::now_iso();
     if let Some(run) = snap.requirements[index].test_runs.last_mut() {
         if run.status != "running" {
             return Err(ApiError::conflict("当前没有进行中的测试轮次"));
+        }
+        if !actor.can_plan() && !is_tester && run.by != actor.id {
+            return Err(ApiError::forbidden("只有认领该需求测试或发起本轮测试的成员可以提交测试结论"));
         }
         run.status = if passed { "passed" } else { "failed" }.to_string();
         run.finished_at = Some(at.clone());
@@ -2739,11 +2729,19 @@ pub fn test_fail(
     )
 }
 
-pub fn freeze(snap: &mut Snapshot, actor: &User, reference: &str) -> Result<Requirement, ApiError> {
+pub fn freeze(
+    snap: &mut Snapshot,
+    actor: &User,
+    reference: &str,
+    publish_gate: bool,
+) -> Result<Requirement, ApiError> {
     require_plan(actor, "冻结需求的")?;
     let index = req_index(snap, reference, actor)?;
     if snap.requirements[index].status != STATUS_TEST_PASSED {
         return Err(ApiError::conflict("只有测试通过的需求可以冻结"));
+    }
+    if publish_gate {
+        enforce_publish_gate(&snap.requirements[index])?;
     }
     snap.requirements[index].status = STATUS_FROZEN.to_string();
     snap.requirements[index].updated_at = crate::now_iso();
@@ -2800,11 +2798,15 @@ pub fn release(
     actor: &User,
     reference: &str,
     input: ReleaseInput,
+    publish_gate: bool,
 ) -> Result<Requirement, ApiError> {
     require_plan(actor, "发布需求的")?;
     let index = req_index(snap, reference, actor)?;
     if snap.requirements[index].status != STATUS_FROZEN {
         return Err(ApiError::conflict("只有已冻结的需求可以发布"));
+    }
+    if publish_gate {
+        enforce_publish_gate(&snap.requirements[index])?;
     }
     let raw_version = validate_short_text(&input.version, "发布版本号", 40)?;
     let version = if raw_version.is_empty() {
@@ -2908,13 +2910,15 @@ pub fn cancel_requirement(
     let index = req_index(snap, reference, actor)?;
     if matches!(
         snap.requirements[index].status.as_str(),
-        STATUS_DONE | STATUS_CANCELLED
+        STATUS_RELEASED | STATUS_DONE | STATUS_CANCELLED
     ) {
-        return Err(ApiError::conflict("需求已完成或已取消，无需再取消"));
+        return Err(ApiError::conflict("已发布、已完成或已取消的需求不能再取消"));
     }
     snap.requirements[index].status = STATUS_CANCELLED.to_string();
     snap.requirements[index].in_scope = false;
     snap.requirements[index].updated_at = crate::now_iso();
+    let iteration_id = snap.requirements[index].iteration_id.clone();
+    recompute_iteration_schedule(snap, &iteration_id);
     let requirement = snap.requirements[index].clone();
     snap.notify(
         &requirement.owner_id,
@@ -3179,6 +3183,38 @@ fn platform_owner_id(snap: &Snapshot, raw: Option<&str>) -> Result<Option<String
     Ok(raw.map(str::to_string))
 }
 
+fn clean_gitlab_project_id(raw: Option<String>) -> Result<Option<String>, ApiError> {
+    match raw {
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if !crate::gitlab::is_valid_project_id(trimmed) {
+                return Err(ApiError::bad("GitLab 项目 ID 必须为纯数字"));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        None => Ok(None),
+    }
+}
+
+fn clean_gitlab_project_path(raw: Option<String>) -> Result<Option<String>, ApiError> {
+    match raw {
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if !crate::gitlab::is_valid_project_path(trimmed) {
+                return Err(ApiError::bad("GitLab 项目路径不能包含 ..、:// 或控制字符"));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        None => Ok(None),
+    }
+}
+
 pub fn create_platform(
     snap: &mut Snapshot,
     actor: &User,
@@ -3235,8 +3271,8 @@ pub fn create_platform(
         active: input.active.unwrap_or(true),
         owner_id: platform_owner_id(snap, input.owner_id.as_deref())?,
         lead_ids: platform_user_ids(snap, &input.lead_ids.unwrap_or_default(), "平台接口人")?,
-        gitlab_project_id: input.gitlab_project_id,
-        gitlab_project_path: input.gitlab_project_path,
+        gitlab_project_id: clean_gitlab_project_id(input.gitlab_project_id)?,
+        gitlab_project_path: clean_gitlab_project_path(input.gitlab_project_path)?,
     };
     snap.platforms.push(platform.clone());
     snap.push_event(
@@ -3301,13 +3337,11 @@ pub fn update_platform(
         snap.platforms[index].lead_ids = platform_user_ids(snap, &lead_ids, "平台接口人")?;
     }
     if input.gitlab_project_id.is_some() {
-        snap.platforms[index].gitlab_project_id =
-            input.gitlab_project_id.filter(|id| !id.trim().is_empty());
+        snap.platforms[index].gitlab_project_id = clean_gitlab_project_id(input.gitlab_project_id)?;
     }
     if input.gitlab_project_path.is_some() {
-        snap.platforms[index].gitlab_project_path = input
-            .gitlab_project_path
-            .filter(|path| !path.trim().is_empty());
+        snap.platforms[index].gitlab_project_path =
+            clean_gitlab_project_path(input.gitlab_project_path)?;
     }
     let platform = snap.platforms[index].clone();
     snap.push_event(
@@ -3798,15 +3832,15 @@ pub struct SkillProjectsInput {
     pub disabled_projects: Vec<String>,
 }
 
-/// 记录一次技能被实际调用（调用方触发；这里只累加计数）。
-pub fn record_skill_use(snap: &mut Snapshot, id: &str) -> Result<Skill, ApiError> {
-    let index = snap
-        .skills
-        .iter()
-        .position(|skill| skill.id == id)
-        .ok_or_else(|| ApiError::not_found("技能不存在"))?;
-    snap.skills[index].usage_count = snap.skills[index].usage_count.saturating_add(1);
-    Ok(snap.skills[index].clone())
+/// 技能对当前用户是否可见（与 /skills 列表权限一致）。
+pub fn skill_visible_to(skill: &Skill, actor: &User) -> bool {
+    if actor.has_role(ROLE_ADMIN) {
+        return true;
+    }
+    if actor.can_plan() {
+        return skill.scope == "global" || skill.owner_id == actor.id;
+    }
+    (skill.scope == "global" && skill.status == "active") || skill.owner_id == actor.id
 }
 
 /// 配置技能在哪些项目里停用（仅管理员）。
@@ -3865,6 +3899,84 @@ fn bounded_text(value: &str, label: &str, max: usize) -> Result<String, ApiError
     Ok(value.trim().to_string())
 }
 
+pub fn apply_document_update(
+    requirement: &mut Requirement,
+    actor: &User,
+    input: DocumentInput,
+) -> Result<(EventDraft, Vec<NotificationDraft>), ApiError> {
+    if !actor.can_product() && !actor.can_plan() {
+        return Err(ApiError::forbidden(format!(
+            "{} 没有编辑需求文档的权限（需要产品/负责人/管理员身份）",
+            actor.name
+        )));
+    }
+    if !actor.can_plan() && !requirement_visible_to(requirement, actor) {
+        return Err(ApiError::not_found("需求不存在"));
+    }
+    check_not_creating(requirement, "编辑需求文档")?;
+    // 有产品身份不等于能改任意需求的文档：只有这条需求的产品负责人，
+    // 或负责人/管理员才能写，否则 A 产品可以把 B 产品的需求改成完全不同的内容。
+    if requirement.owner_id != actor.id && !actor.can_plan() {
+        return Err(ApiError::forbidden(
+            "只有这条需求的产品负责人或负责人/管理员可以编辑需求文档",
+        ));
+    }
+    if input.summary.is_none() && input.acceptance_criteria.is_none() && input.body.is_none() {
+        return Err(ApiError::bad("没有需要保存的文档内容"));
+    }
+    if let Some(expected) = input.expected_version {
+        if expected != requirement.document.version {
+            return Err(ApiError::conflict("需求文档已被其他人更新，请刷新后再保存"));
+        }
+    }
+    if let Some(summary) = input.summary {
+        requirement.document.summary = bounded_text(&summary, "需求摘要", 4_000)?;
+    }
+    if let Some(criteria) = input.acceptance_criteria {
+        requirement.document.acceptance_criteria = bounded_text(&criteria, "验收标准", 40_000)?;
+    }
+    if let Some(body) = input.body {
+        requirement.document.body = bounded_text(&body, "需求正文", 200_000)?;
+    }
+    let at = crate::now_iso();
+    requirement.document.version += 1;
+    requirement.document.updated_at = Some(at.clone());
+    requirement.document.updated_by = Some(actor.id.clone());
+    requirement.updated_at = at;
+    let mut audience: Vec<String> = dev_assignee_ids(requirement);
+    if let Some(designer) = &requirement.designer_id {
+        audience.push(designer.clone());
+    }
+    if requirement.owner_id != actor.id {
+        audience.push(requirement.owner_id.clone());
+    }
+    audience.sort();
+    audience.dedup();
+    let notifications: Vec<NotificationDraft> = audience
+        .into_iter()
+        .filter(|user_id| user_id != &actor.id)
+        .map(|user_id| NotificationDraft {
+            user_id,
+            kind: "requirement.document_updated".to_string(),
+            requirement_id: Some(requirement.id.clone()),
+            title: format!("{} 需求文档已更新", requirement.code),
+            body: format!(
+                "{} 更新了需求文档（文档 v{}），请查看最新摘要与验收标准。",
+                actor.name, requirement.document.version
+            ),
+        })
+        .collect();
+    let event = EventDraft {
+        actor_id: Some(actor.id.clone()),
+        kind: "requirement.document_updated".to_string(),
+        requirement_id: Some(requirement.id.clone()),
+        iteration_id: Some(requirement.iteration_id.clone()),
+        payload: json!({"documentVersion": requirement.document.version}),
+    };
+    Ok((event, notifications))
+}
+
+#[cfg(test)]
 pub fn update_requirement_document(
     snap: &mut Snapshot,
     actor: &User,
@@ -3878,68 +3990,24 @@ pub fn update_requirement_document(
         )));
     }
     let index = req_index(snap, reference, actor)?;
-    check_not_creating(&snap.requirements[index], "编辑需求文档")?;
-    // 有产品身份不等于能改任意需求的文档：只有这条需求的产品负责人，
-    // 或负责人/管理员才能写，否则 A 产品可以把 B 产品的需求改成完全不同的内容。
-    if snap.requirements[index].owner_id != actor.id && !actor.can_plan() {
-        return Err(ApiError::forbidden(
-            "只有这条需求的产品负责人或负责人/管理员可以编辑需求文档",
-        ));
-    }
-    if input.summary.is_none() && input.acceptance_criteria.is_none() && input.body.is_none() {
-        return Err(ApiError::bad("没有需要保存的文档内容"));
-    }
-    if let Some(expected) = input.expected_version {
-        if expected != snap.requirements[index].document.version {
-            return Err(ApiError::conflict("需求文档已被其他人更新，请刷新后再保存"));
-        }
-    }
-    if let Some(summary) = input.summary {
-        snap.requirements[index].document.summary = bounded_text(&summary, "需求摘要", 4_000)?;
-    }
-    if let Some(criteria) = input.acceptance_criteria {
-        snap.requirements[index].document.acceptance_criteria =
-            bounded_text(&criteria, "验收标准", 40_000)?;
-    }
-    if let Some(body) = input.body {
-        snap.requirements[index].document.body = bounded_text(&body, "需求正文", 200_000)?;
-    }
-    let at = crate::now_iso();
-    snap.requirements[index].document.version += 1;
-    snap.requirements[index].document.updated_at = Some(at.clone());
-    snap.requirements[index].document.updated_by = Some(actor.id.clone());
-    snap.requirements[index].updated_at = at;
+    let (event, notifications) =
+        apply_document_update(&mut snap.requirements[index], actor, input)?;
     let requirement = snap.requirements[index].clone();
-    let mut audience: Vec<String> = dev_assignee_ids(&requirement);
-    if let Some(designer) = &requirement.designer_id {
-        audience.push(designer.clone());
-    }
-    if requirement.owner_id != actor.id {
-        audience.push(requirement.owner_id.clone());
-    }
-    audience.sort();
-    audience.dedup();
-    for user_id in audience {
-        if user_id == actor.id {
-            continue;
-        }
+    for notice in notifications {
         snap.notify(
-            &user_id,
-            "requirement.document_updated",
-            Some(&requirement.id),
-            &format!("{} 需求文档已更新", requirement.code),
-            &format!(
-                "{} 更新了需求文档（文档 v{}），请查看最新摘要与验收标准。",
-                actor.name, requirement.document.version
-            ),
+            &notice.user_id,
+            &notice.kind,
+            notice.requirement_id.as_deref(),
+            &notice.title,
+            &notice.body,
         );
     }
     snap.push_event(
-        Some(&actor.id),
-        "requirement.document_updated",
-        Some(&requirement.id),
-        Some(&requirement.iteration_id),
-        json!({"documentVersion": requirement.document.version}),
+        event.actor_id.as_deref(),
+        &event.kind,
+        event.requirement_id.as_deref(),
+        event.iteration_id.as_deref(),
+        event.payload,
     );
     Ok(requirement)
 }
@@ -4130,7 +4198,7 @@ pub fn add_artifact(
     };
     snap.requirements[index].artifacts.push(meta.clone());
     snap.requirements[index].updated_at = meta.created_at.clone();
-    snap.artifact_contents.push(ArtifactContent {
+    snap.pending_artifact_writes.push(ArtifactContent {
         id: meta.id.clone(),
         content,
     });
@@ -4189,6 +4257,9 @@ pub fn artifact_for(snap: &Snapshot, actor: &User, id: &str) -> Result<ArtifactM
                 .any(|artifact| artifact.id == id)
         })
         .ok_or_else(|| ApiError::not_found("附件不存在"))?;
+    if !requirement_visible_to(requirement, actor) && !actor.can_plan() {
+        return Err(ApiError::not_found("附件不存在"));
+    }
     let artifact = requirement
         .artifacts
         .iter()
@@ -4262,7 +4333,8 @@ pub fn delete_artifact(snap: &mut Snapshot, actor: &User, id: &str) -> Result<St
     snap.requirements[index]
         .artifacts
         .retain(|artifact| artifact.id != id);
-    snap.artifact_contents.retain(|item| item.id != id);
+    snap.pending_artifact_writes.retain(|item| item.id != id);
+    snap.pending_artifact_deletes.push(id.to_string());
     snap.requirements[index].updated_at = crate::now_iso();
     let requirement_id = snap.requirements[index].id.clone();
     let iteration_id = snap.requirements[index].iteration_id.clone();
@@ -4383,7 +4455,7 @@ mod tests {
             created_by: owner_id.to_string(),
             design_version: None,
         });
-        snap.artifact_contents.push(ArtifactContent {
+        snap.pending_artifact_writes.push(ArtifactContent {
             id: "art-1".to_string(),
             content: "abc".to_string(),
         });
@@ -4406,12 +4478,28 @@ mod tests {
     #[test]
     fn shared_deliverable_kinds_stay_readable() {
         for kind in ["design", "prototype", "test-report"] {
-            let snap = snapshot_with_artifact(kind, "u-owner");
+            let mut snap = snapshot_with_artifact(kind, "u-owner");
+            snap.requirements[0].status = STATUS_PUBLISHED.to_string();
             let stranger = user("u-stranger", &["dev"]);
             assert!(
                 artifact_for(&snap, &stranger, "art-1").is_ok(),
-                "{kind} must stay readable by everyone"
+                "{kind} must stay readable by everyone once published"
             );
+        }
+    }
+
+    #[test]
+    fn draft_deliverables_are_hidden_from_strangers() {
+        for kind in ["design", "prototype", "test-report", "attachment"] {
+            let snap = snapshot_with_artifact(kind, "u-owner");
+            let stranger = user("u-stranger", &["dev"]);
+            let owner = user("u-owner", &["product"]);
+            let lead = user("u-lead", &["lead"]);
+            let err = artifact_for(&snap, &stranger, "art-1")
+                .expect_err("draft artifacts must not be readable by strangers");
+            assert_eq!(err.status, axum::http::StatusCode::NOT_FOUND);
+            assert!(artifact_for(&snap, &owner, "art-1").is_ok());
+            assert!(artifact_for(&snap, &lead, "art-1").is_ok());
         }
     }
 
@@ -4602,16 +4690,21 @@ mod tests {
             json!({ "delivery": "uuid-delivery-1" }),
         );
         crate::db::save_snapshot(&conn, &mut snap).unwrap();
-        assert!(crate::db::has_webhook_delivery(&conn, "uuid-delivery-1").unwrap());
-        assert!(!crate::db::has_webhook_delivery(&conn, "uuid-delivery-2").unwrap());
+        let seen = |delivery: &str| -> bool {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM webhook_deliveries WHERE delivery = ?1)",
+                rusqlite::params![delivery],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+                != 0
+        };
+        assert!(seen("uuid-delivery-1"));
+        assert!(!seen("uuid-delivery-2"));
 
         delete_artifact(&mut snap, &owner, &art.id).unwrap();
         crate::db::save_snapshot(&conn, &mut snap).unwrap();
-        let reloaded = crate::db::load_snapshot(&conn).unwrap();
-        assert!(!reloaded
-            .artifact_contents
-            .iter()
-            .any(|item| item.id == art.id));
+        assert!(crate::db::artifact_content(&conn, &art.id).unwrap().is_none());
     }
 
     #[test]
@@ -4981,9 +5074,13 @@ mod tests {
             .iter()
             .all(|item| item.kind != "design"));
         assert!(
-            snap.artifact_contents.is_empty(),
+            snap.pending_artifact_writes.is_empty(),
             "artifact bodies must not linger"
         );
+        assert!(snap
+            .pending_artifact_deletes
+            .iter()
+            .any(|id| id == "art-1"));
         assert!(requirement.sessions[0].archived);
         assert!(requirement.primary_session_id.is_none());
         assert!(snap
@@ -5341,6 +5438,330 @@ mod tests {
             "order": 1, "active": true, "leadIds": []
         }))
         .expect("fixture platform")
+    }
+
+    #[test]
+    fn create_platform_validates_gitlab_project_id_and_path() {
+        let mut snap = snapshot_with(STATUS_PUBLISHED, &["S1-001"]);
+        snap.groups.push(
+            serde_json::from_value(json!({
+                "id": "g",
+                "name": "Group",
+                "order": 1,
+                "active": true,
+            }))
+            .unwrap(),
+        );
+        let lead = user("u-lead", &["lead"]);
+        let bad_id: PlatformInput = serde_json::from_value(json!({
+            "groupId": "g",
+            "name": "Web",
+            "shortName": "web",
+            "order": 1,
+            "gitlabProjectId": "12/../../users",
+        }))
+        .unwrap();
+        assert!(create_platform(&mut snap, &lead, bad_id).is_err());
+
+        let bad_path: PlatformInput = serde_json::from_value(json!({
+            "groupId": "g",
+            "name": "Web",
+            "shortName": "web",
+            "order": 1,
+            "gitlabProjectPath": "group/../secret",
+        }))
+        .unwrap();
+        assert!(create_platform(&mut snap, &lead, bad_path).is_err());
+
+        let good: PlatformInput = serde_json::from_value(json!({
+            "groupId": "g",
+            "name": "Web",
+            "shortName": "web",
+            "order": 1,
+            "gitlabProjectId": "12345",
+            "gitlabProjectPath": "org/web-app",
+        }))
+        .unwrap();
+        let created = create_platform(&mut snap, &lead, good).unwrap();
+        assert_eq!(created.gitlab_project_id.as_deref(), Some("12345"));
+        assert_eq!(created.gitlab_project_path.as_deref(), Some("org/web-app"));
+    }
+
+    #[test]
+    fn dev_start_requires_dev_role_and_platform_ownership() {
+        let mut snap = snapshot_with(STATUS_IN_PROGRESS, &["S1-001"]);
+        snap.platforms.push(platform("web", "Web"));
+        snap.requirements[0].platform_ids = vec!["web".to_string()];
+        let mut dev_web = user("u-dev-web", &["dev"]);
+        dev_web.platforms = vec!["web".to_string()];
+        let mut dev_ios = user("u-dev-ios", &["dev"]);
+        dev_ios.platforms = vec!["ios".to_string()];
+        let qa = user("u-qa", &["test"]);
+        snap.requirements[0].dev_tasks = vec![serde_json::from_value(json!({
+            "id": "dt-1",
+            "platformId": "web",
+            "assigneeId": "u-dev-web",
+            "status": DEV_ASSIGNED,
+        }))
+        .unwrap()];
+
+        assert!(dev_start(&mut snap, &qa, "S1-001", "web").is_err());
+        assert!(dev_start(&mut snap, &dev_ios, "S1-001", "web").is_err());
+        assert!(dev_start(&mut snap, &dev_web, "S1-001", "web").is_ok());
+    }
+
+    #[test]
+    fn publish_gate_rejects_incomplete_gate_atomically() {
+        let mut snap = snapshot_with(STATUS_TEST_PASSED, &["S1-001"]);
+        let lead = user("u-lead", &["lead"]);
+        snap.requirements[0].document.acceptance_criteria = String::new();
+        assert!(freeze(&mut snap, &lead, "S1-001", true).is_err());
+        assert!(
+            release(
+                &mut snap,
+                &lead,
+                "S1-001",
+                ReleaseInput {
+                    version: "1.0.0".to_string(),
+                },
+                true
+            )
+            .is_err()
+        );
+
+        snap.requirements[0].document.acceptance_criteria = "AC 1".to_string();
+        snap.requirements[0].design_status = DESIGN_DELIVERED.to_string();
+        assert!(freeze(&mut snap, &lead, "S1-001", true).is_ok());
+        assert!(
+            release(
+                &mut snap,
+                &lead,
+                "S1-001",
+                ReleaseInput {
+                    version: "1.0.0".to_string(),
+                },
+                true
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn dev_finish_validates_days_reason_and_preserves_custom_branch() {
+        let mut snap = snapshot_with(STATUS_IN_PROGRESS, &["S1-001"]);
+        snap.requirements[0].platform_ids = vec!["web".to_string()];
+        let mut dev = user("u-dev", &["dev"]);
+        dev.platforms = vec!["web".to_string()];
+        snap.requirements[0].dev_tasks = vec![serde_json::from_value(json!({
+            "id": "dt-1",
+            "platformId": "web",
+            "assigneeId": "u-dev",
+            "status": DEV_IN_PROGRESS,
+            "branch": "custom/branch",
+        }))
+        .unwrap()];
+
+        assert!(
+            dev_finish(
+                &mut snap,
+                &dev,
+                "S1-001",
+                DevFinishInput {
+                    platform_id: "web".to_string(),
+                    note: String::new(),
+                    actual_days: Some(0.0),
+                    blocked_reason: None,
+                },
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            dev_finish(
+                &mut snap,
+                &dev,
+                "S1-001",
+                DevFinishInput {
+                    platform_id: "web".to_string(),
+                    note: String::new(),
+                    actual_days: Some(400.0),
+                    blocked_reason: None,
+                },
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            dev_finish(
+                &mut snap,
+                &dev,
+                "S1-001",
+                DevFinishInput {
+                    platform_id: "web".to_string(),
+                    note: String::new(),
+                    actual_days: Some(2.0),
+                    blocked_reason: Some("x".repeat(1001)),
+                },
+                true,
+            )
+            .is_err()
+        );
+
+        let mut updated = dev_finish(
+            &mut snap,
+            &dev,
+            "S1-001",
+            DevFinishInput {
+                platform_id: "web".to_string(),
+                note: "done".to_string(),
+                actual_days: Some(2.0),
+                blocked_reason: None,
+            },
+            true,
+        )
+        .unwrap();
+        let task = updated.dev_task_mut("web").unwrap();
+        assert_eq!(task.branch.as_deref(), Some("custom/branch"));
+    }
+
+    #[test]
+    fn finish_test_enforces_tester_or_owner_or_planner() {
+        let mut snap = snapshot_with(STATUS_TESTING, &["S1-001"]);
+        let other_qa = user("u-qa-other", &["qa"]);
+        let qa = user("u-qa", &["qa"]);
+        snap.requirements[0].tester_id = Some("u-qa".to_string());
+        snap.requirements[0].test_runs.push(
+            serde_json::from_value(json!({
+                "id": "run-1",
+                "status": "running",
+                "startedAt": "2026-01-01T00:00:00Z",
+                "by": "u-qa",
+            }))
+            .unwrap(),
+        );
+
+        let err = test_pass(
+            &mut snap,
+            &other_qa,
+            "S1-001",
+            TestResultInput {
+                note: String::new(),
+                bug_url: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
+        assert!(
+            test_pass(
+                &mut snap,
+                &qa,
+                "S1-001",
+                TestResultInput {
+                    note: "ok".to_string(),
+                    bug_url: None,
+                }
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn backlog_requirement_cannot_be_claimed_and_released_cannot_cancel() {
+        let mut snap = snapshot_with(STATUS_BACKLOG, &["S1-001"]);
+        let mut dev = user("u-dev", &["dev"]);
+        dev.platforms = vec!["web".to_string()];
+        assert!(
+            dev_claim(
+                &mut snap,
+                &dev,
+                "S1-001",
+                "web",
+                &WorkPlanInput::default()
+            )
+            .is_err()
+        );
+
+        let mut released_snap = snapshot_with(STATUS_RELEASED, &["S1-002"]);
+        let lead = user("u-lead", &["lead"]);
+        assert!(cancel_requirement(&mut released_snap, &lead, "S1-002").is_err());
+    }
+
+    #[test]
+    fn dev_reopen_aborts_running_test_run_and_uses_platform_name() {
+        let mut snap = snapshot_with(STATUS_TESTING, &["S1-001"]);
+        snap.requirements[0].platform_ids = vec!["web".to_string()];
+        snap.platforms.push(platform("web", "Web端"));
+        let mut dev = user("u-dev", &["dev"]);
+        dev.platforms = vec!["web".to_string()];
+        snap.users.push(dev.clone());
+        snap.requirements[0].owner_id = "u-owner".to_string();
+        snap.requirements[0].dev_tasks = vec![serde_json::from_value(json!({
+            "id": "dt-1",
+            "platformId": "web",
+            "assigneeId": "u-dev",
+            "status": DEV_DONE,
+        }))
+        .unwrap()];
+        snap.requirements[0].test_runs.push(
+            serde_json::from_value(json!({
+                "id": "run-1",
+                "status": "running",
+                "startedAt": "2026-01-01T00:00:00Z",
+                "by": "u-qa",
+            }))
+            .unwrap(),
+        );
+
+        let updated = dev_reopen(&mut snap, &dev, "S1-001", "web").unwrap();
+        let run = &updated.test_runs[0];
+        assert_eq!(run.status, "aborted");
+        assert!(run.finished_at.is_some());
+        assert!(snap
+            .pending_notifications
+            .iter()
+            .any(|n| n.body.contains("Web端")));
+    }
+
+    #[test]
+    fn concurrent_dev_claim_threads_allow_only_single_winner() {
+        let mut snap = snapshot_with(STATUS_PUBLISHED, &["S1-001"]);
+        snap.requirements[0].platform_ids = vec!["web".to_string()];
+        snap.platforms.push(platform("web", "Web端"));
+        let mut devs = Vec::new();
+        for i in 0..4 {
+            let mut dev = user(&format!("u-dev-{i}"), &["dev"]);
+            dev.platforms = vec!["web".to_string()];
+            snap.users.push(dev.clone());
+            devs.push(dev);
+        }
+
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(snap));
+        let results: Vec<Result<Requirement, ApiError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = devs
+                .iter()
+                .map(|dev| {
+                    let shared = std::sync::Arc::clone(&shared);
+                    scope.spawn(move || {
+                        let mut guard = shared.lock().unwrap();
+                        dev_claim(&mut guard, dev, "S1-001", "web", &WorkPlanInput::default())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+
+        let ok_count = results.iter().filter(|r| r.is_ok()).count();
+        let rejected_count = results
+            .iter()
+            .filter(|r| matches!(r, Err(err) if err.status == axum::http::StatusCode::FORBIDDEN && err.message.contains("已指派给")))
+            .count();
+        assert_eq!(ok_count, 1, "only one concurrent claim may succeed");
+        assert_eq!(rejected_count, 3, "other concurrent claims must be rejected");
+        let final_snap = shared.lock().unwrap();
+        assert_eq!(final_snap.requirements[0].dev_tasks.len(), 1);
     }
 
 }

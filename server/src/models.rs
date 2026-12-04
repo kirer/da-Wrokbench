@@ -4,10 +4,6 @@ use serde_json::{json, Value};
 pub const STATUS_DRAFT: &str = "draft";
 pub const STATUS_CREATING: &str = "creating";
 pub const STATUS_CREATE_FAILED: &str = "create_failed";
-pub const STATUS_PENDING_REVIEW: &str = "pending_review";
-pub const STATUS_CHANGES_REQUESTED: &str = "changes_requested";
-pub const STATUS_APPROVED: &str = "approved";
-pub const STATUS_SCHEDULED: &str = "scheduled";
 pub const STATUS_BACKLOG: &str = "backlog";
 /// 已发布：产品提交后直接进入该状态，团队各角色自行认领。
 pub const STATUS_PUBLISHED: &str = "published";

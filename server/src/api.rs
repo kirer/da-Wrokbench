@@ -18,6 +18,7 @@ use axum::{Json, Router};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -58,38 +59,48 @@ pub enum Store {
 pub struct AppState {
     pub store: Store,
     pub config: Arc<Config>,
-    /// 已吊销的 JWT（jti -> 原过期时间戳）。退出登录后旧 token 立刻失效，
-    /// 不再等到 TTL 自然过期。只在内存里，重启后失效——重启本身也让
-    /// 未过期的 token 失去意义（客户端会重新登录）。
+    /// 已吊销的 JWT（jti -> 原过期时间戳）。
     pub revoked: Arc<Mutex<std::collections::HashMap<String, i64>>>,
-    /// 简单的按 key 令牌桶，用于登录/Webhook 这类无鉴权入口。
+    /// 简单的按 key 令牌桶，用于登录/Webhook/内部令牌失败限流。
     pub limiter: Arc<Mutex<std::collections::HashMap<String, RateBucket>>>,
     /// 进程级请求指标（/metrics 暴露），用于基础可观测性。
     pub metrics: Arc<crate::metrics::Metrics>,
+    /// 受管的钉钉工作通知队列（仅在开启工作通知时存在）。
+    pub work_notifier: Option<Arc<crate::dingtalk::WorkNotifier>>,
+    /// SSE 事件广播通道：事务提交成功后唤醒在线 SSE 流。
+    pub event_tx: tokio::sync::broadcast::Sender<i64>,
+    /// 在线 SSE 连接数跟踪（per-user 上限 8，全局上限 256）。
+    pub sse_connections: Arc<Mutex<std::collections::HashMap<String, usize>>>,
 }
+
+/// 限流器最大桶数：防止恶意伪造大量不同 key 导致内存无界增长。
+const LIMITER_MAX_ENTRIES: usize = 4096;
 
 /// 令牌桶：capacity 个令牌，每 refill_secs 秒补满一个。
 #[derive(Clone, Copy)]
 pub struct RateBucket {
     tokens: f64,
     last: i64,
+    seq: u64,
     capacity: f64,
     refill_secs: f64,
 }
 
 impl RateBucket {
-    fn new(capacity: f64, refill_secs: f64, now: i64) -> Self {
+    fn new(capacity: f64, refill_secs: f64, now: i64, seq: u64) -> Self {
         Self {
             tokens: capacity,
             last: now,
+            seq,
             capacity,
             refill_secs,
         }
     }
 
-    fn take(&mut self, now: i64) -> bool {
+    fn take(&mut self, now: i64, seq: u64) -> bool {
         let elapsed = (now - self.last).max(0) as f64;
         self.last = now;
+        self.seq = seq;
         self.tokens = (self.tokens + elapsed / self.refill_secs).min(self.capacity);
         if self.tokens < 1.0 {
             return false;
@@ -104,48 +115,125 @@ impl RateBucket {
 }
 
 impl AppState {
-    pub fn new_sqlite(conn: rusqlite::Connection, config: Config) -> Self {
+    pub fn new_sqlite(
+        conn: rusqlite::Connection,
+        config: Config,
+        work_notifier: Option<Arc<crate::dingtalk::WorkNotifier>>,
+    ) -> Self {
         // 启动时把库里已吊销的 token 载入内存：重启后旧 token 仍然失效。
         let revoked_map = crate::db::load_revoked(&conn)
             .unwrap_or_default()
             .into_iter()
             .collect();
+        let (event_tx, _) = tokio::sync::broadcast::channel(256);
         Self {
             store: Store::Sqlite(Arc::new(Mutex::new(conn))),
             config: Arc::new(config),
             revoked: Arc::new(Mutex::new(revoked_map)),
             limiter: Arc::new(Mutex::new(std::collections::HashMap::new())),
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            work_notifier,
+            event_tx,
+            sse_connections: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
 
-    pub fn new_postgres(pool: crate::pg::Pool, config: Config) -> Self {
+    pub fn new_postgres(
+        pool: crate::pg::Pool,
+        config: Config,
+        work_notifier: Option<Arc<crate::dingtalk::WorkNotifier>>,
+    ) -> Self {
+        let (event_tx, _) = tokio::sync::broadcast::channel(256);
         Self {
             store: Store::Postgres(pool),
             config: Arc::new(config),
             revoked: Arc::new(Mutex::new(std::collections::HashMap::new())),
             limiter: Arc::new(Mutex::new(std::collections::HashMap::new())),
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            work_notifier,
+            event_tx,
+            sse_connections: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+
+    pub(crate) fn enqueue_work_notices(&self, notices: Vec<crate::dingtalk::WorkNotice>) {
+        if let Some(notifier) = &self.work_notifier {
+            notifier.enqueue_all(notices);
+        }
+    }
+
+    pub(crate) fn notify_event(&self) {
+        let _ = self.event_tx.send(1);
+    }
+
+    pub fn spawn_background_tasks(&self) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut handles = Vec::new();
+        let state_cleanup = self.clone();
+        handles.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+            loop {
+                interval.tick().await;
+                let now = unix_now();
+                if let Ok(mut map) = state_cleanup.revoked.lock() {
+                    map.retain(|_, exp| *exp > now);
+                }
+            }
+        }));
+        if let Store::Postgres(pool) = &self.store {
+            let pool = pool.clone();
+            let tx = self.event_tx.clone();
+            handles.push(tokio::spawn(async move {
+                let mut last_id = crate::pg::latest_event_id(&pool).await.unwrap_or(0);
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+                loop {
+                    interval.tick().await;
+                    if let Ok(latest) = crate::pg::latest_event_id(&pool).await {
+                        if latest > last_id {
+                            last_id = latest;
+                            let _ = tx.send(latest);
+                        }
+                    }
+                }
+            }));
+        }
+        handles
+    }
+
+    pub async fn shutdown(&self) {
+        if let Some(notifier) = &self.work_notifier {
+            notifier.shutdown().await;
         }
     }
 
     /// 返回 false 表示超限。key 由调用方拼成「路由:来源」，不同入口互不影响。
     pub(crate) fn allow(&self, key: &str, capacity: f64, refill_secs: f64) -> bool {
+        static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let now = unix_now();
+        let seq = NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut buckets = match self.limiter.lock() {
             Ok(guard) => guard,
             Err(_) => return true, // 锁坏了也不能让登录彻底不可用
         };
-        // 顺手清掉长期不用的 key，避免按 IP 无限增长。
-        if buckets.len() > 4096 {
+        if !buckets.contains_key(key) && buckets.len() >= LIMITER_MAX_ENTRIES {
             buckets.retain(|_, bucket| now - bucket.last < 3600);
+            if buckets.len() >= LIMITER_MAX_ENTRIES {
+                let to_evict = (buckets.len() - LIMITER_MAX_ENTRIES + 256).min(buckets.len());
+                let mut entries: Vec<(String, i64, u64)> = buckets
+                    .iter()
+                    .map(|(k, b)| (k.clone(), b.last, b.seq))
+                    .collect();
+                entries.sort_by_key(|(_, last, bucket_seq)| (*last, *bucket_seq));
+                for (old_key, _, _) in entries.into_iter().take(to_evict) {
+                    buckets.remove(&old_key);
+                }
+            }
         }
         let bucket = buckets
             .entry(key.to_string())
-            .or_insert_with(|| RateBucket::new(capacity, refill_secs, now));
+            .or_insert_with(|| RateBucket::new(capacity, refill_secs, now, seq));
         bucket.capacity = capacity;
         bucket.refill_secs = refill_secs;
-        bucket.take(now)
+        bucket.take(now, seq)
     }
 
     /// 成功登录把预扣的令牌还回去：只有失败尝试才真正消耗配额。
@@ -159,37 +247,47 @@ impl AppState {
         }
     }
 
-    fn is_revoked(&self, jti: &str, now: i64) -> bool {
-        let Ok(mut revoked) = self.revoked.lock() else {
-            return false;
-        };
-        revoked.retain(|_, expires_at| *expires_at > now);
-        revoked.contains_key(jti)
-    }
-
-    fn revoke(&self, jti: &str, expires_at: i64) {
-        if jti.is_empty() {
-            return;
-        }
-        if let Ok(mut revoked) = self.revoked.lock() {
-            revoked.insert(jti.to_string(), expires_at);
-        }
-        // SQLite 落库：重启后旧 token 仍然失效（Postgres 多实例共享另需外部存储）。
-        if let Store::Sqlite(db) = &self.store {
-            if let Ok(conn) = db.lock() {
-                if let Err(error) = crate::db::insert_revoked(&conn, jti, expires_at) {
-                    tracing::warn!("吊销 token 落库失败：{error}");
-                }
+    pub(crate) async fn is_revoked(&self, jti: &str, now: i64) -> Result<bool, ApiError> {
+        {
+            let revoked = self.revoked.lock().map_err(|_| {
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "令牌吊销状态异常")
+            })?;
+            if revoked.get(jti).is_some_and(|expires_at| *expires_at > now) {
+                return Ok(true);
             }
         }
-        // Postgres 也落库：后台异步写，重启后旧 token 仍失效。
         if let Store::Postgres(pool) = &self.store {
-            let pool = pool.clone();
-            let jti = jti.to_string();
-            tokio::spawn(async move {
-                let _ = crate::pg::insert_revoked(&pool, &jti, expires_at).await;
-            });
+            if crate::pg::is_revoked(pool, jti, now).await? {
+                if let Ok(mut revoked) = self.revoked.lock() {
+                    revoked.insert(jti.to_string(), now + self.config.token_ttl_seconds);
+                }
+                return Ok(true);
+            }
         }
+        Ok(false)
+    }
+
+    pub(crate) async fn revoke(&self, jti: &str, expires_at: i64) -> Result<(), ApiError> {
+        if jti.is_empty() {
+            return Ok(());
+        }
+        match &self.store {
+            Store::Sqlite(_) => {
+                let jti_owned = jti.to_string();
+                with_sqlite_blocking(self, move |conn| {
+                    Ok(crate::db::insert_revoked(conn, &jti_owned, expires_at)?)
+                })
+                .await?;
+            }
+            Store::Postgres(pool) => {
+                crate::pg::insert_revoked(pool, jti, expires_at).await?;
+            }
+        }
+        let mut revoked = self.revoked.lock().map_err(|_| {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "令牌吊销状态异常")
+        })?;
+        revoked.insert(jti.to_string(), expires_at);
+        Ok(())
     }
 
     /// 启动时把已吊销 token 载入内存（Postgres 后端）。SQLite 在 new_sqlite 里已加载。
@@ -215,10 +313,7 @@ async fn find_user(state: &AppState, id: &str) -> Result<Option<User>, ApiError>
             let id = id.to_string();
             with_sqlite_blocking(state, move |conn| Ok(db::find_user(conn, &id)?)).await
         }
-        Store::Postgres(pool) => {
-            let (_, snapshot) = crate::pg::load(pool, false).await?;
-            Ok(snapshot.users.into_iter().find(|user| user.id == id))
-        }
+        Store::Postgres(pool) => crate::pg::find_user(pool, id).await,
     }
 }
 
@@ -238,7 +333,123 @@ struct Claims {
     jti: String,
 }
 
+pub(crate) fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    ip.is_loopback()
+        || match ip {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(|v4| v4.is_loopback())
+                .unwrap_or(false),
+            std::net::IpAddr::V4(_) => false,
+        }
+}
+
+pub(crate) async fn bearer_admin_authorized(parts: &Parts, state: &AppState) -> bool {
+    let header = parts
+        .headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let token = header.strip_prefix("Bearer ").unwrap_or_default();
+    if token.is_empty() {
+        return false;
+    }
+    let Ok(data) = decode::<Claims>(
+        token,
+        &DecodingKey::from_secret(state.config.auth_secret.as_bytes()),
+        &Validation::new(Algorithm::HS256),
+    ) else {
+        return false;
+    };
+    if !data.claims.jti.is_empty() && state.is_revoked(&data.claims.jti, unix_now()).await.unwrap_or(true) {
+        return false;
+    }
+    if data.claims.provider != state.config.auth_provider {
+        return false;
+    }
+    find_user(state, &data.claims.sub)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|user| user.active && user.has_role(ROLE_ADMIN))
+}
+
 pub struct AuthUser(pub User);
+
+pub struct SseAuth(pub User, pub Option<(String, i64)>);
+
+async fn authenticate_parts(
+    parts: &Parts,
+    state: &AppState,
+) -> Result<(User, Option<(String, i64)>), ApiError> {
+    let peer = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0);
+    let internal = parts
+        .headers
+        .get("x-workbench-internal-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !internal.is_empty() {
+        if !constant_time_eq(internal, &state.config.internal_token) {
+            let peer_key = peer
+                .map(|addr| addr.ip().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            if !state.allow(&format!("internal_token:{peer_key}"), 20.0, 1.0) {
+                return Err(ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "内部令牌尝试过于频繁，请稍后再试",
+                ));
+            }
+            return Err(ApiError::unauthorized("内部令牌无效"));
+        }
+        let loopback = peer.map(|addr| is_loopback_ip(addr.ip())).unwrap_or(false);
+        if !loopback && !state.config.allow_remote_internal {
+            return Err(ApiError::forbidden(
+                "内部调用只允许来自本机；跨机调用需显式配置 WORKBENCH_INTERNAL_ALLOW_REMOTE=1",
+            ));
+        }
+        let actor = parts
+            .headers
+            .get("x-workbench-actor")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        if let Some(user) = find_user(state, actor).await? {
+            if user.active {
+                return Ok((user, None));
+            }
+        }
+        return Err(ApiError::unauthorized("内部调用身份无效"));
+    }
+    let header = parts
+        .headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let token = header.strip_prefix("Bearer ").unwrap_or_default();
+    if token.is_empty() {
+        return Err(ApiError::unauthorized("请先在工作台登录"));
+    }
+    let validation = Validation::new(Algorithm::HS256);
+    let data = decode::<Claims>(
+        token,
+        &DecodingKey::from_secret(state.config.auth_secret.as_bytes()),
+        &validation,
+    )
+    .map_err(|_| ApiError::unauthorized("登录已过期，请重新登录"))?;
+    if !data.claims.jti.is_empty() && state.is_revoked(&data.claims.jti, unix_now()).await? {
+        return Err(ApiError::unauthorized("登录已失效，请重新登录"));
+    }
+    if data.claims.provider != state.config.auth_provider {
+        return Err(ApiError::unauthorized("登录方式已变更，请重新登录"));
+    }
+    let user = find_user(state, &data.claims.sub)
+        .await?
+        .filter(|user| user.active)
+        .ok_or_else(|| ApiError::unauthorized("账号不存在或已停用"))?;
+    Ok((user, Some((data.claims.jti, data.claims.exp))))
+}
 
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = ApiError;
@@ -247,87 +458,34 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let internal = parts
-            .headers
-            .get("x-workbench-internal-token")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
-        if !internal.is_empty() && constant_time_eq(internal, &state.config.internal_token) {
-            // 内部令牌是 host BFF 的机器凭据，不是浏览器凭据。默认只接受本机
-            // 回环地址；跨机部署必须显式打开并配合网络隔离/mTLS。
-            let peer = parts
-                .extensions
-                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-                .map(|info| info.0);
-            let loopback = peer
-                .map(|addr| {
-                    addr.ip().is_loopback()
-                        || match addr.ip() {
-                            std::net::IpAddr::V6(ip) => ip
-                                .to_ipv4_mapped()
-                                .map(|v4| v4.is_loopback())
-                                .unwrap_or(false),
-                            std::net::IpAddr::V4(_) => false,
-                        }
-                })
-                .unwrap_or(false);
-            if !loopback && !state.config.allow_remote_internal {
-                return Err(ApiError::forbidden(
-                    "内部调用只允许来自本机；跨机调用需显式配置 WORKBENCH_INTERNAL_ALLOW_REMOTE=1",
-                ));
-            }
-            let actor = parts
-                .headers
-                .get("x-workbench-actor")
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default();
-            if let Some(user) = find_user(state, actor).await? {
-                if user.active {
-                    return Ok(AuthUser(user));
-                }
-            }
-            return Err(ApiError::unauthorized("内部调用身份无效"));
-        }
-        let header = parts
-            .headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
-        let token = header.strip_prefix("Bearer ").unwrap_or_default();
-        if token.is_empty() {
-            return Err(ApiError::unauthorized("请先在工作台登录"));
-        }
-        let validation = Validation::new(Algorithm::HS256);
-        let data = decode::<Claims>(
-            token,
-            &DecodingKey::from_secret(state.config.auth_secret.as_bytes()),
-            &validation,
-        )
-        .map_err(|_| ApiError::unauthorized("登录已过期，请重新登录"))?;
-        if !data.claims.jti.is_empty() && state.is_revoked(&data.claims.jti, unix_now()) {
-            return Err(ApiError::unauthorized("登录已失效，请重新登录"));
-        }
-        // 切换登录方式后，旧方式签发的令牌不能再当有效凭据用（两种方式共用同一个密钥）。
-        if data.claims.provider != state.config.auth_provider {
-            return Err(ApiError::unauthorized("登录方式已变更，请重新登录"));
-        }
-        let user = find_user(state, &data.claims.sub)
-            .await?
-            .filter(|user| user.active)
-            .ok_or_else(|| ApiError::unauthorized("账号不存在或已停用"))?;
+        let (user, _) = authenticate_parts(parts, state).await?;
         Ok(AuthUser(user))
     }
 }
 
+impl FromRequestParts<AppState> for SseAuth {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let (user, token_meta) = authenticate_parts(parts, state).await?;
+        Ok(SseAuth(user, token_meta))
+    }
+}
+
 pub(crate) fn constant_time_eq(left: &str, right: &str) -> bool {
-    if left.len() != right.len() {
-        return false;
+    let a = left.as_bytes();
+    let b = right.as_bytes();
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for idx in 0..max_len {
+        let ba = a.get(idx).copied().unwrap_or(0);
+        let bb = b.get(idx).copied().unwrap_or(0);
+        diff |= usize::from(ba ^ bb);
     }
-    let mut result = 0u8;
-    for (a, b) in left.bytes().zip(right.bytes()) {
-        result |= a ^ b;
-    }
-    result == 0
+    diff == 0
 }
 
 fn issue_token(config: &Config, user: &User) -> Result<(String, i64), ApiError> {
@@ -413,11 +571,10 @@ async fn health(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
 }
 
 async fn auth_config(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let snapshot = read_snapshot(&state).await?;
     let mock = if state.config.auth_provider == "mock" {
+        let users = crate::store_ops::list_users(&state).await?;
         Value::Array(
-            snapshot
-                .users
+            users
                 .iter()
                 .filter(|user| user.active)
                 .map(|user| user.public_json())
@@ -494,7 +651,7 @@ async fn auth_logout(
             &DecodingKey::from_secret(state.config.auth_secret.as_bytes()),
             &Validation::new(Algorithm::HS256),
         ) {
-            state.revoke(&data.claims.jti, data.claims.exp);
+            state.revoke(&data.claims.jti, data.claims.exp).await?;
         }
     }
     Ok(Json(json!({ "ok": true })))
@@ -585,6 +742,7 @@ async fn dingtalk_exchange_inner(
             "{}/v1.0/oauth2/userAccessToken",
             state.config.dingtalk_oauth_base
         ))
+        .timeout(crate::dingtalk::DINGTALK_TIMEOUT)
         .json(&json!({
             "clientId": client_id,
             "clientSecret": client_secret,
@@ -619,6 +777,7 @@ async fn dingtalk_exchange_inner(
             "{}/v1.0/contact/users/me",
             state.config.dingtalk_oauth_base
         ))
+        .timeout(crate::dingtalk::DINGTALK_TIMEOUT)
         .header("x-acs-dingtalk-access-token", &token_body.access_token)
         .send()
         .await
@@ -640,27 +799,38 @@ async fn dingtalk_exchange_inner(
             format!("钉钉用户响应不合法：{error}"),
         )
     })?;
+    let clean_union = crate::dingtalk::clean_opt_str(profile.union_id);
+    let clean_open = crate::dingtalk::clean_opt_str(profile.open_id);
+    let clean_mobile = crate::dingtalk::clean_opt_str(profile.mobile);
+    let clean_avatar = crate::dingtalk::clean_opt_str(profile.avatar_url);
+    if clean_union.is_none() && clean_open.is_none() && clean_mobile.is_none() {
+        return Err(ApiError::forbidden("钉钉未返回可用于匹配账号的身份信息"));
+    }
     let user = mutate(state, |snapshot| {
         let user = snapshot
             .users
             .iter_mut()
             .find(|user| {
-                (profile.union_id.is_some() && user.dingtalk_union_id == profile.union_id)
-                    || (profile.open_id.is_some() && user.dingtalk_open_id == profile.open_id)
-                    || (profile.mobile.is_some() && user.mobile == profile.mobile)
+                (clean_union.is_some()
+                    && crate::dingtalk::clean_opt_str(user.dingtalk_union_id.clone()) == clean_union)
+                    || (clean_open.is_some()
+                        && crate::dingtalk::clean_opt_str(user.dingtalk_open_id.clone())
+                            == clean_open)
+                    || (clean_mobile.is_some()
+                        && crate::dingtalk::clean_opt_str(user.mobile.clone()) == clean_mobile)
             })
             .ok_or_else(|| ApiError::forbidden("你的钉钉账号还没有开通研发工作台，请联系管理员"))?;
         if !user.active {
             return Err(ApiError::forbidden("账号已停用"));
         }
-        if profile.union_id.is_some() {
-            user.dingtalk_union_id = profile.union_id.clone();
+        if clean_union.is_some() {
+            user.dingtalk_union_id = clean_union.clone();
         }
-        if profile.open_id.is_some() {
-            user.dingtalk_open_id = profile.open_id.clone();
+        if clean_open.is_some() {
+            user.dingtalk_open_id = clean_open.clone();
         }
-        if profile.avatar_url.is_some() {
-            user.avatar_url = profile.avatar_url.clone();
+        if clean_avatar.is_some() {
+            user.avatar_url = clean_avatar.clone();
         }
         Ok(user.clone())
     })
@@ -729,17 +899,32 @@ async fn experience_report(
 ) -> Result<Json<Value>, ApiError> {
     let snapshot = read_snapshot(&state).await?;
     let query: String = input.query.chars().take(4000).collect();
-    Ok(Json(crate::experience::report(
-        &snapshot,
-        query.trim(),
-        input.exclude.as_deref().unwrap_or(""),
-        input.limit.unwrap_or(5),
-    )))
+    let exclude = input.exclude.unwrap_or_default();
+    let limit = input.limit.unwrap_or(5);
+    let report = tokio::task::spawn_blocking(move || {
+        crate::experience::report(&snapshot, query.trim(), &exclude, limit)
+    })
+    .await
+    .map_err(|error| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("经验聚合任务失败：{error}"),
+        )
+    })?;
+    Ok(Json(report))
 }
 
-// ---------------------------------------------------------------------------
-// State
-// ---------------------------------------------------------------------------
+pub(crate) fn if_none_match_matches(raw: &str, etag: &str) -> bool {
+    fn strip_weak(value: &str) -> &str {
+        let trimmed = value.trim();
+        trimmed.strip_prefix("W/").unwrap_or(trimmed).trim()
+    }
+    let target = strip_weak(etag);
+    raw.split(',').any(|part| {
+        let item = part.trim();
+        item == "*" || strip_weak(item) == target
+    })
+}
 
 async fn get_state(
     State(state): State<AppState>,
@@ -749,17 +934,24 @@ async fn get_state(
     let actor_id = actor.id.clone();
     let revision = state_revision(&state).await?;
     let (unread, latest_notif) = notification_watermark(&state, &actor_id).await?;
-    let etag = format!("\"{revision}:{unread}:{latest_notif}\"");
-    // 先做轻量 ETag 比对：命中直接 304，省掉加载整份快照 + 拼装 JSON 的开销。
+    let fast_etag = format!("\"{revision}:{unread}:{latest_notif}\"");
     if headers
         .get(axum::http::header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
-        == Some(etag.as_str())
+        .is_some_and(|raw| if_none_match_matches(raw, &fast_etag))
     {
-        return Ok((StatusCode::NOT_MODIFIED, [(axum::http::header::ETAG, etag)]).into_response());
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (axum::http::header::CACHE_CONTROL, "private, no-cache".to_string()),
+                (axum::http::header::ETAG, fast_etag),
+            ],
+        )
+            .into_response());
     }
-    let snapshot = read_snapshot(&state).await?;
-    let all_notifications = notifications_for(&state, &actor_id, 500).await?;
+    let (snapshot, all_notifications, unread, latest_notif) =
+        crate::store_ops::read_state_bundle(&state, &actor_id).await?;
+    let etag = format!("\"{}:{unread}:{latest_notif}\"", snapshot.revision);
     let notification_groups = build_notification_groups(&snapshot, &all_notifications);
     let notifications: Vec<_> = all_notifications.into_iter().take(50).collect();
     let actor = snapshot
@@ -804,7 +996,14 @@ async fn get_state(
         // 没接 GitLab 时 MR / 流水线是演示数据，前端据此把它标成“演示”，不做可点的真链接。
         "gitlabConfigured": gitlab::configured(&state.config),
     });
-    Ok(([(axum::http::header::ETAG, etag)], Json(payload)).into_response())
+    Ok((
+        [
+            (axum::http::header::CACHE_CONTROL, "private, no-cache".to_string()),
+            (axum::http::header::ETAG, etag),
+        ],
+        Json(payload),
+    )
+        .into_response())
 }
 
 async fn requirement_by_session(
@@ -862,10 +1061,7 @@ async fn select_project(
     AuthUser(actor): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let project = mutate(&state, |snapshot| {
-        domain::select_project(snapshot, &actor, &id)
-    })
-    .await?;
+    let project = crate::store_ops::select_project(&state, &actor.id, &id).await?;
     Ok(Json(json!({ "project": project })))
 }
 
@@ -903,10 +1099,7 @@ async fn select_iteration(
     AuthUser(actor): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let iteration = mutate(&state, |snapshot| {
-        domain::select_iteration(snapshot, &actor, &id)
-    })
-    .await?;
+    let iteration = crate::store_ops::select_iteration(&state, &actor.id, &id).await?;
     Ok(Json(json!({ "iteration": iteration })))
 }
 
@@ -1169,10 +1362,8 @@ async fn update_requirement_document(
     Path(id): Path<String>,
     Json(input): Json<domain::DocumentInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let requirement = mutate(&state, |snapshot| {
-        domain::update_requirement_document(snapshot, &actor, &id, input)
-    })
-    .await?;
+    let requirement =
+        crate::store_ops::update_requirement_document(&state, &actor, &id, input).await?;
     Ok(Json(json!({ "requirement": requirement })))
 }
 
@@ -1196,20 +1387,9 @@ async fn get_artifact(
 ) -> Result<Json<Value>, ApiError> {
     let snapshot = read_snapshot(&state).await?;
     let artifact = domain::artifact_for(&snapshot, &actor, &id)?;
-    let content = match &state.store {
-        Store::Sqlite(_) => {
-            let id = id.clone();
-            with_sqlite_blocking(&state, move |conn| Ok(db::artifact_content(conn, &id)?)).await?
-        }
-        Store::Postgres(pool) => {
-            let (_, full) = crate::pg::load(pool, true).await?;
-            full.artifact_contents
-                .iter()
-                .find(|item| item.id == id)
-                .map(|item| item.content.clone())
-        }
-    }
-    .ok_or_else(|| ApiError::not_found("附件内容不存在"))?;
+    let content = crate::store_ops::artifact_content(&state, &id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("附件内容不存在"))?;
     Ok(Json(json!({ "artifact": artifact, "content": content })))
 }
 
@@ -1267,19 +1447,19 @@ async fn dev_start(
     Json(input): Json<PlatformActionBody>,
 ) -> Result<Json<Value>, ApiError> {
     let platform_id = input.platform_id.clone();
-    let requirement = mutate(&state, |snapshot| {
-        domain::dev_start(snapshot, &actor, &id, &platform_id)
+    let (mut requirement, platform_opt) = mutate(&state, |snapshot| {
+        let req = domain::dev_start(snapshot, &actor, &id, &platform_id)?;
+        let platform = snapshot
+            .platforms
+            .iter()
+            .find(|platform| platform.id == platform_id)
+            .cloned();
+        Ok((req, platform))
     })
     .await?;
     let mut integration_warning = Value::Null;
     if gitlab::configured(&state.config) {
-        let snapshot = read_snapshot(&state).await?;
-        if let Some(platform) = snapshot
-            .platforms
-            .iter()
-            .find(|platform| platform.id == input.platform_id)
-            .cloned()
-        {
+        if let Some(platform) = platform_opt {
             let branch = gitlab::branch_name(&state.config, &requirement.code, &input.platform_id);
             let branch_result = match tokio::time::timeout(
                 std::time::Duration::from_secs(15),
@@ -1295,29 +1475,35 @@ async fn dev_start(
             };
             match branch_result {
                 Ok(()) => {
-                    mutate(&state, |snapshot| {
-                        if let Some(index) = snapshot
+                    let req_id = requirement.id.clone();
+                    let pid = input.platform_id.clone();
+                    let actor_id = actor.id.clone();
+                    let branch_saved = branch.clone();
+                    if let Some(updated) = mutate(&state, move |snapshot| {
+                        let Some(index) = snapshot
                             .requirements
                             .iter()
-                            .position(|item| item.id == requirement.id)
-                        {
-                            if let Some(task) =
-                                snapshot.requirements[index].dev_task_mut(&input.platform_id)
-                            {
-                                task.branch = Some(branch.clone());
-                                task.pipeline_status = Some("pending".to_string());
-                            }
-                            snapshot.push_event(
-                                Some(&actor.id),
-                                "integration.gitlab_branch",
-                                Some(&requirement.id),
-                                None,
-                                json!({ "platformId": input.platform_id, "branch": branch }),
-                            );
+                            .position(|item| item.id == req_id)
+                        else {
+                            return Ok(None);
+                        };
+                        if let Some(task) = snapshot.requirements[index].dev_task_mut(&pid) {
+                            task.branch = Some(branch_saved.clone());
+                            task.pipeline_status = Some("pending".to_string());
                         }
-                        Ok(())
+                        snapshot.push_event(
+                            Some(&actor_id),
+                            "integration.gitlab_branch",
+                            Some(&req_id),
+                            None,
+                            json!({ "platformId": pid, "branch": branch_saved }),
+                        );
+                        Ok(Some(snapshot.requirements[index].clone()))
                     })
-                    .await?;
+                    .await?
+                    {
+                        requirement = updated;
+                    }
                 }
                 Err(error) => {
                     // 上游原文只进服务端日志，不回传给客户端，也不写进任务备注。
@@ -1354,15 +1540,6 @@ async fn dev_start(
         })
         .await?
     };
-    // GitLab 成功时分支 / MR / 流水线是在上面另一次 mutate 里写入的，
-    // 手里的 requirement 还是调用前的克隆：返回前必须重新读一次。
-    let requirement_id = requirement.id.clone();
-    let requirement = read_snapshot(&state)
-        .await?
-        .requirements
-        .into_iter()
-        .find(|item| item.id == requirement_id)
-        .unwrap_or(requirement);
     Ok(Json(json!({
         "requirement": requirement,
         "integrationWarning": integration_warning
@@ -1389,7 +1566,11 @@ async fn retry_gitlab(
         .find(|item| item.id == id || item.code == id)
         .cloned()
         .ok_or_else(|| ApiError::not_found("需求不存在"))?;
-    if !actor.can_plan() && requirement.owner_id != actor.id {
+    let is_assignee = requirement.dev_tasks.iter().any(|t| {
+        t.platform_id == input.platform_id
+            && t.assignee_id.as_deref() == Some(actor.id.as_str())
+    });
+    if !actor.can_plan() && requirement.owner_id != actor.id && !is_assignee {
         return Err(ApiError::forbidden("没有权限重试该需求的 GitLab 集成"));
     }
     if !requirement
@@ -1510,19 +1691,19 @@ async fn dev_finish(
     let platform_id = input.platform_id.clone();
     let note = input.note.clone();
     let mock_integration = !gitlab::configured(&state.config);
-    let requirement = mutate(&state, |snapshot| {
-        domain::dev_finish(snapshot, &actor, &id, input, mock_integration)
+    let (mut requirement, platform_opt) = mutate(&state, |snapshot| {
+        let req = domain::dev_finish(snapshot, &actor, &id, input, mock_integration)?;
+        let platform = snapshot
+            .platforms
+            .iter()
+            .find(|platform| platform.id == platform_id)
+            .cloned();
+        Ok((req, platform))
     })
     .await?;
     let mut integration_warning = Value::Null;
     if gitlab::configured(&state.config) {
-        let snapshot = read_snapshot(&state).await?;
-        if let Some(platform) = snapshot
-            .platforms
-            .iter()
-            .find(|platform| platform.id == platform_id)
-            .cloned()
-        {
+        if let Some(platform) = platform_opt {
             let branch = requirement
                 .dev_tasks
                 .iter()
@@ -1565,39 +1746,45 @@ async fn dev_finish(
                     .ok()
                     .and_then(|res| res.ok())
                     .flatten();
-                    mutate(&state, |snapshot| {
-                        if let Some(index) = snapshot
+                    let req_id = requirement.id.clone();
+                    let pid = platform_id.clone();
+                    let actor_id = actor.id.clone();
+                    let branch_saved = branch.clone();
+                    if let Some(updated) = mutate(&state, move |snapshot| {
+                        let Some(index) = snapshot
                             .requirements
                             .iter()
-                            .position(|item| item.id == requirement.id)
-                        {
-                            if let Some(task) =
-                                snapshot.requirements[index].dev_task_mut(&platform_id)
-                            {
-                                task.branch = Some(branch.clone());
-                                task.mr_url = Some(mr.url.clone());
-                                if let Some(pipeline) = &pipeline {
-                                    task.pipeline_status = Some(pipeline.status.clone());
-                                    task.pipeline_url = pipeline.url.clone();
-                                } else {
-                                    task.pipeline_status = Some("pending".to_string());
-                                }
+                            .position(|item| item.id == req_id)
+                        else {
+                            return Ok(None);
+                        };
+                        if let Some(task) = snapshot.requirements[index].dev_task_mut(&pid) {
+                            task.branch = Some(branch_saved);
+                            task.mr_url = Some(mr.url.clone());
+                            if let Some(pipeline) = &pipeline {
+                                task.pipeline_status = Some(pipeline.status.clone());
+                                task.pipeline_url = pipeline.url.clone();
+                            } else {
+                                task.pipeline_status = Some("pending".to_string());
                             }
-                            snapshot.push_event(
-                                Some(&actor.id),
-                                "integration.gitlab_mr",
-                                Some(&requirement.id),
-                                None,
-                                json!({
-                                    "platformId": platform_id,
-                                    "mrUrl": mr.url,
-                                    "iid": mr.iid
-                                }),
-                            );
                         }
-                        Ok(())
+                        snapshot.push_event(
+                            Some(&actor_id),
+                            "integration.gitlab_mr",
+                            Some(&req_id),
+                            None,
+                            json!({
+                                "platformId": pid,
+                                "mrUrl": mr.url,
+                                "iid": mr.iid
+                            }),
+                        );
+                        Ok(Some(snapshot.requirements[index].clone()))
                     })
-                    .await?;
+                    .await?
+                    {
+                        requirement = updated;
+                    }
                 }
                 Err(error) => {
                     // 上游原文只进服务端日志，不回传给客户端，也不写进任务备注。
@@ -1634,15 +1821,6 @@ async fn dev_finish(
         })
         .await?
     };
-    // GitLab 成功时分支 / MR / 流水线是在上面另一次 mutate 里写入的，
-    // 手里的 requirement 还是调用前的克隆：返回前必须重新读一次。
-    let requirement_id = requirement.id.clone();
-    let requirement = read_snapshot(&state)
-        .await?
-        .requirements
-        .into_iter()
-        .find(|item| item.id == requirement_id)
-        .unwrap_or(requirement);
     Ok(Json(json!({
         "requirement": requirement,
         "integrationWarning": integration_warning
@@ -1716,17 +1894,11 @@ async fn freeze(
     AuthUser(actor): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    if state.config.publish_gate {
-        let snapshot = read_snapshot(&state).await?;
-        if let Some(item) = snapshot
-            .requirements
-            .iter()
-            .find(|item| item.id == id || item.code == id)
-        {
-            domain::enforce_publish_gate(item)?;
-        }
-    }
-    let requirement = mutate(&state, |snapshot| domain::freeze(snapshot, &actor, &id)).await?;
+    let publish_gate = state.config.publish_gate;
+    let requirement = mutate(&state, |snapshot| {
+        domain::freeze(snapshot, &actor, &id, publish_gate)
+    })
+    .await?;
     Ok(Json(json!({ "requirement": requirement })))
 }
 
@@ -1745,18 +1917,9 @@ async fn release(
     Path(id): Path<String>,
     Json(input): Json<domain::ReleaseInput>,
 ) -> Result<Json<Value>, ApiError> {
-    if state.config.publish_gate {
-        let snapshot = read_snapshot(&state).await?;
-        if let Some(item) = snapshot
-            .requirements
-            .iter()
-            .find(|item| item.id == id || item.code == id)
-        {
-            domain::enforce_publish_gate(item)?;
-        }
-    }
+    let publish_gate = state.config.publish_gate;
     let requirement = mutate(&state, |snapshot| {
-        domain::release(snapshot, &actor, &id, input)
+        domain::release(snapshot, &actor, &id, input, publish_gate)
     })
     .await?;
     Ok(Json(json!({ "requirement": requirement })))
@@ -1827,15 +1990,15 @@ async fn create_platform_group(
     AuthUser(actor): AuthUser,
     Json(input): Json<domain::PlatformGroupInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let item = mutate(&state, |snapshot| {
-        domain::create_platform_group(snapshot, &actor, input)
+    let (item, groups, platforms) = mutate(&state, |snapshot| {
+        let item = domain::create_platform_group(snapshot, &actor, input)?;
+        Ok((item, snapshot.groups.clone(), snapshot.platforms.clone()))
     })
     .await?;
-    let snapshot = read_snapshot(&state).await?;
     Ok(Json(json!({
         "item": item,
-        "platformGroups": snapshot.groups,
-        "platforms": snapshot.platforms
+        "platformGroups": groups,
+        "platforms": platforms
     })))
 }
 
@@ -1845,15 +2008,15 @@ async fn update_platform_group(
     Path(id): Path<String>,
     Json(input): Json<domain::PlatformGroupInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let item = mutate(&state, |snapshot| {
-        domain::update_platform_group(snapshot, &actor, &id, input)
+    let (item, groups, platforms) = mutate(&state, |snapshot| {
+        let item = domain::update_platform_group(snapshot, &actor, &id, input)?;
+        Ok((item, snapshot.groups.clone(), snapshot.platforms.clone()))
     })
     .await?;
-    let snapshot = read_snapshot(&state).await?;
     Ok(Json(json!({
         "item": item,
-        "platformGroups": snapshot.groups,
-        "platforms": snapshot.platforms
+        "platformGroups": groups,
+        "platforms": platforms
     })))
 }
 
@@ -1865,20 +2028,20 @@ async fn archive_platform_group(
     if action != "archive" && action != "restore" {
         return Err(ApiError::bad("action 只能是 archive 或 restore"));
     }
-    mutate(&state, |snapshot| {
+    let (groups, platforms) = mutate(&state, |snapshot| {
         domain::archive_platform(
             snapshot,
             &actor,
             "platform-groups",
             &id,
             action == "restore",
-        )
+        )?;
+        Ok((snapshot.groups.clone(), snapshot.platforms.clone()))
     })
     .await?;
-    let snapshot = read_snapshot(&state).await?;
     Ok(Json(json!({
-        "platformGroups": snapshot.groups,
-        "platforms": snapshot.platforms
+        "platformGroups": groups,
+        "platforms": platforms
     })))
 }
 
@@ -1887,15 +2050,15 @@ async fn create_platform(
     AuthUser(actor): AuthUser,
     Json(input): Json<domain::PlatformInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let item = mutate(&state, |snapshot| {
-        domain::create_platform(snapshot, &actor, input)
+    let (item, groups, platforms) = mutate(&state, |snapshot| {
+        let item = domain::create_platform(snapshot, &actor, input)?;
+        Ok((item, snapshot.groups.clone(), snapshot.platforms.clone()))
     })
     .await?;
-    let snapshot = read_snapshot(&state).await?;
     Ok(Json(json!({
         "item": item,
-        "platformGroups": snapshot.groups,
-        "platforms": snapshot.platforms
+        "platformGroups": groups,
+        "platforms": platforms
     })))
 }
 
@@ -1905,15 +2068,15 @@ async fn update_platform(
     Path(id): Path<String>,
     Json(input): Json<domain::PlatformInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let item = mutate(&state, |snapshot| {
-        domain::update_platform(snapshot, &actor, &id, input)
+    let (item, groups, platforms) = mutate(&state, |snapshot| {
+        let item = domain::update_platform(snapshot, &actor, &id, input)?;
+        Ok((item, snapshot.groups.clone(), snapshot.platforms.clone()))
     })
     .await?;
-    let snapshot = read_snapshot(&state).await?;
     Ok(Json(json!({
         "item": item,
-        "platformGroups": snapshot.groups,
-        "platforms": snapshot.platforms
+        "platformGroups": groups,
+        "platforms": platforms
     })))
 }
 
@@ -1925,14 +2088,14 @@ async fn archive_platform(
     if action != "archive" && action != "restore" {
         return Err(ApiError::bad("action 只能是 archive 或 restore"));
     }
-    mutate(&state, |snapshot| {
-        domain::archive_platform(snapshot, &actor, "platforms", &id, action == "restore")
+    let (groups, platforms) = mutate(&state, |snapshot| {
+        domain::archive_platform(snapshot, &actor, "platforms", &id, action == "restore")?;
+        Ok((snapshot.groups.clone(), snapshot.platforms.clone()))
     })
     .await?;
-    let snapshot = read_snapshot(&state).await?;
     Ok(Json(json!({
-        "platformGroups": snapshot.groups,
-        "platforms": snapshot.platforms
+        "platformGroups": groups,
+        "platforms": platforms
     })))
 }
 
@@ -2045,11 +2208,11 @@ async fn review_skill(
 
 async fn skill_use(
     State(state): State<AppState>,
-    AuthUser(_actor): AuthUser,
+    AuthUser(actor): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let skill = mutate(&state, |snapshot| domain::record_skill_use(snapshot, &id)).await?;
-    Ok(Json(json!({ "skill": skill })))
+    let usage_count = crate::store_ops::record_skill_use(&state, &actor, &id).await?;
+    Ok(Json(json!({ "ok": true, "usageCount": usage_count })))
 }
 
 async fn skill_projects(
@@ -2186,6 +2349,79 @@ struct EventsQuery {
     limit: Option<usize>,
 }
 
+const SSE_MAX_PER_USER: usize = 8;
+const SSE_MAX_GLOBAL: usize = 256;
+
+struct SseConnectionGuard {
+    user_id: String,
+    map: std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>,
+}
+
+impl SseConnectionGuard {
+    fn acquire(
+        user_id: &str,
+        map: &std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    ) -> Result<Self, ApiError> {
+        let mut guard = map
+            .lock()
+            .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "SSE 连接计数锁不可用"))?;
+        let total: usize = guard.values().sum();
+        let current = guard.get(user_id).copied().unwrap_or(0);
+        if total >= SSE_MAX_GLOBAL || current >= SSE_MAX_PER_USER {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "实时事件流连接数已达上限",
+            ));
+        }
+        guard.insert(user_id.to_string(), current + 1);
+        Ok(Self {
+            user_id: user_id.to_string(),
+            map: std::sync::Arc::clone(map),
+        })
+    }
+}
+
+impl Drop for SseConnectionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            if let Some(count) = guard.get_mut(&self.user_id) {
+                if *count <= 1 {
+                    guard.remove(&self.user_id);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn event_visible_to(event: &Event, snapshot: &Snapshot, actor: &User) -> bool {
+    // 普通成员看到的是业务事件流；管理员/集成/技能审核的载荷只给管理员，
+    // 否则 /events 等于绕过 /audit 的权限检查。
+    if !actor.has_role(ROLE_ADMIN)
+        && (event.kind.starts_with("admin.")
+            || event.kind.starts_with("integration.")
+            || event.kind.starts_with("skill."))
+    {
+        return false;
+    }
+    if let Some(req_id) = event.requirement_id.as_deref() {
+        if let Some(req) = snapshot.requirements.iter().find(|r| r.id == req_id) {
+            return actor.can_plan() || domain::requirement_visible_to(req, actor);
+        }
+        if !actor.can_plan() && event.actor_id.as_deref() != Some(actor.id.as_str()) {
+            return !matches!(
+                event.kind.as_str(),
+                "requirement.created"
+                    | "requirement.deleted"
+                    | "requirement.artifact_added"
+                    | "requirement.document_updated"
+            );
+        }
+    }
+    true
+}
+
 async fn list_events(
     State(state): State<AppState>,
     AuthUser(actor): AuthUser,
@@ -2197,63 +2433,101 @@ async fn list_events(
         query.limit.unwrap_or(100).clamp(1, 500),
     )
     .await?;
-    // 普通成员看到的是业务事件流；管理员/集成/技能审核的载荷只给管理员，
-    // 否则 /events 等于绕过 /audit 的权限检查。
-    if !actor.has_role(ROLE_ADMIN) {
-        items.retain(|event| {
-            !event.kind.starts_with("admin.")
-                && !event.kind.starts_with("integration.")
-                && !event.kind.starts_with("skill.")
-        });
+    if !items.is_empty() {
+        let snapshot = read_snapshot(&state).await?;
+        items.retain(|event| event_visible_to(event, &snapshot, &actor));
     }
     Ok(Json(json!({ "events": items })))
 }
 
-/// SSE 事件流：把新事件实时推给客户端，替代高频轮询。非管理员过滤敏感事件。
+/// SSE 事件流：基于 broadcast channel 实时推新事件，定期复核会话与吊销状态。
 async fn events_stream(
     State(state): State<AppState>,
-    AuthUser(actor): AuthUser,
+    SseAuth(actor, token_meta): SseAuth,
     Query(query): Query<EventsQuery>,
-) -> axum::response::sse::Sse<
-    impl futures::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
+) -> Result<
+    axum::response::sse::Sse<
+        impl futures::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
+    >,
+    ApiError,
 > {
-    use axum::response::sse::{Event, KeepAlive, Sse};
+    use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+    let guard = SseConnectionGuard::acquire(&actor.id, &state.sse_connections)?;
     let start = match query.since {
         Some(value) => value,
         None => latest_event_id(&state).await.unwrap_or(0),
     };
-    let is_admin = actor.has_role(ROLE_ADMIN);
-    let state = state.clone();
-    let stream = futures::stream::unfold(start, move |cursor| {
-        let state = state.clone();
-        async move {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            match events_since(&state, cursor, 200).await {
-                Ok(mut items) if !items.is_empty() => {
-                    // 先记录本批最大 id 作为下一游标：即使整批都被权限过滤掉，游标也要前进，
-                    // 否则非管理员会卡在同一批、且大量受限事件会把后续业务事件挤出 LIMIT 窗口。
-                    let next_cursor = items.last().map(|event| event.id).unwrap_or(cursor);
-                    if !is_admin {
-                        items.retain(|event| {
-                            !event.kind.starts_with("admin.")
-                                && !event.kind.starts_with("integration.")
-                                && !event.kind.starts_with("skill.")
-                        });
+    let rx = state.event_tx.subscribe();
+    let mut revalidate = tokio::time::interval(std::time::Duration::from_secs(30));
+    revalidate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let initial_backlog = query.since.is_some();
+    let stream = futures::stream::unfold(
+        (
+            state.clone(),
+            actor,
+            token_meta,
+            guard,
+            start,
+            rx,
+            revalidate,
+            initial_backlog,
+        ),
+        |(state_clone, actor, token_meta, guard, mut cursor, mut rx, mut revalidate, mut check_backlog)| async move {
+            loop {
+                if check_backlog {
+                    check_backlog = false;
+                    if let Ok(mut items) = events_since(&state_clone, cursor, 200).await {
+                        if !items.is_empty() {
+                            cursor = items.last().map(|event| event.id).unwrap_or(cursor);
+                            if let Ok(snapshot) = read_snapshot(&state_clone).await {
+                                items.retain(|event| event_visible_to(event, &snapshot, &actor));
+                                if !items.is_empty() {
+                                    let data = serde_json::to_string(&items)
+                                        .unwrap_or_else(|_| "[]".to_string());
+                                    return Some((
+                                        Ok(SseEvent::default().event("workbench").data(data)),
+                                        (
+                                            state_clone,
+                                            actor,
+                                            token_meta,
+                                            guard,
+                                            cursor,
+                                            rx,
+                                            revalidate,
+                                            false,
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
                     }
-                    if items.is_empty() {
-                        return Some((Ok(Event::default().comment("ping")), next_cursor));
-                    }
-                    let data = serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string());
-                    Some((
-                        Ok(Event::default().event("workbench").data(data)),
-                        next_cursor,
-                    ))
                 }
-                _ => Some((Ok(Event::default().comment("ping")), cursor)),
+                tokio::select! {
+                    recv = rx.recv() => {
+                        match recv {
+                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                check_backlog = true;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                    _ = revalidate.tick() => {
+                        let now = unix_now();
+                        if let Some((jti, exp)) = &token_meta {
+                            if *exp <= now || state_clone.is_revoked(jti, now).await.unwrap_or(true) {
+                                return None;
+                            }
+                        }
+                        match find_user(&state_clone, &actor.id).await {
+                            Ok(Some(user)) if user.active => {}
+                            _ => return None,
+                        }
+                    }
+                }
             }
-        }
-    });
-    Sse::new(stream).keep_alive(KeepAlive::default())
+        },
+    );
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15))))
 }
 
 async fn list_audit(
@@ -2373,4 +2647,142 @@ pub fn router(state: AppState) -> Router {
             crate::metrics::track_metrics,
         ))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config() -> Config {
+        Config {
+            auth_provider: "mock".to_string(),
+            auth_secret: "test-secret-0123456789abcdef0123456789".to_string(),
+            internal_token: "test-internal-token".to_string(),
+            public_url: None,
+            dingtalk_client_id: None,
+            dingtalk_client_secret: None,
+            dingtalk_agent_id: None,
+            dingtalk_work_notify: false,
+            dingtalk_api_base: "https://oapi.dingtalk.com".to_string(),
+            dingtalk_oauth_base: "https://api.dingtalk.com".to_string(),
+            dingtalk_default_roles: vec!["dev".to_string()],
+            dingtalk_sync_root_dept: 1,
+            dingtalk_disable_missing: false,
+            gitlab_base_url: None,
+            gitlab_token: None,
+            gitlab_webhook_secret: None,
+            gitlab_default_branch: "main".to_string(),
+            gitlab_branch_template: None,
+            publish_gate: false,
+            token_ttl_seconds: 3600,
+            allow_remote_internal: false,
+        }
+    }
+
+    #[test]
+    fn limiter_enforces_hard_capacity_under_burst_keys() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init_schema(&conn).unwrap();
+        let state = AppState::new_sqlite(conn, test_config(), None);
+        for idx in 0..8000 {
+            let key = format!("auth:10.0.{}.{}", idx / 256, idx % 256);
+            assert!(state.allow(&key, 10.0, 60.0));
+        }
+        let len = state.limiter.lock().unwrap().len();
+        assert!(
+            len <= LIMITER_MAX_ENTRIES,
+            "limiter size {len} exceeded {LIMITER_MAX_ENTRIES}"
+        );
+    }
+
+    #[test]
+    fn if_none_match_matches_handles_weak_and_multi_etags() {
+        assert!(if_none_match_matches("W/\"12\"", "\"12\""));
+        assert!(if_none_match_matches("\"10\", W/\"12\"", "\"12\""));
+        assert!(if_none_match_matches("*", "\"99\""));
+        assert!(!if_none_match_matches("\"11\"", "\"12\""));
+    }
+
+    #[test]
+    fn constant_time_eq_handles_equal_unequal_and_different_lengths() {
+        assert!(constant_time_eq("secret-token", "secret-token"));
+        assert!(!constant_time_eq("secret-token", "secret-tokeN"));
+        assert!(!constant_time_eq("short", "much-longer-token"));
+        assert!(constant_time_eq("", ""));
+    }
+
+    #[test]
+    fn sse_connection_guard_enforces_per_user_limit() {
+        let map = Arc::new(Mutex::new(HashMap::new()));
+        let mut guards = Vec::new();
+        for _ in 0..SSE_MAX_PER_USER {
+            guards.push(SseConnectionGuard::acquire("u-1", &map).unwrap());
+        }
+        let err = SseConnectionGuard::acquire("u-1", &map)
+            .err()
+            .expect("9th connection must be rejected");
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        guards.pop();
+        assert!(SseConnectionGuard::acquire("u-1", &map).is_ok());
+    }
+
+    #[tokio::test]
+    async fn is_revoked_fails_closed_on_poisoned_mutex() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init_schema(&conn).unwrap();
+        let state = AppState::new_sqlite(conn, test_config(), None);
+        let revoked_arc = Arc::clone(&state.revoked);
+        let _ = std::panic::catch_unwind(move || {
+            let _guard = revoked_arc.lock().unwrap();
+            panic!("poison mutex");
+        });
+        assert!(state.is_revoked("any-jti", unix_now()).await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mutate_rollback_does_not_enqueue_work_notices() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init_schema(&conn).unwrap();
+        let state = AppState::new_sqlite(conn, test_config(), None);
+        let res: Result<(), ApiError> = mutate(&state, |snap| {
+            snap.notify("u-1", "req.updated", None, "t", "b");
+            Err(ApiError::bad("force rollback"))
+        })
+        .await;
+        assert!(res.is_err());
+        let snap = read_snapshot(&state).await.unwrap();
+        assert!(snap.pending_work_notices.is_empty());
+    }
+
+    #[test]
+    fn event_visible_to_hides_draft_and_admin_events_from_non_planners() {
+        let mut snap = crate::db::seed_snapshot();
+        let owner_id = snap.requirements[0].owner_id.clone();
+        snap.requirements[0].status = STATUS_DRAFT.to_string();
+        let stranger: User = serde_json::from_value(json!({
+            "id": "u-stranger", "name": "stranger", "roles": ["dev"], "active": true
+        }))
+        .unwrap();
+        let draft_event = Event {
+            id: 1,
+            at: "2026-01-01T00:00:00Z".to_string(),
+            actor_id: Some(owner_id),
+            kind: "requirement.created".to_string(),
+            requirement_id: Some(snap.requirements[0].id.clone()),
+            iteration_id: None,
+            payload: json!({}),
+        };
+        assert!(!event_visible_to(&draft_event, &snap, &stranger));
+
+        let admin_event = Event {
+            id: 2,
+            at: "2026-01-01T00:00:00Z".to_string(),
+            actor_id: None,
+            kind: "admin.user_updated".to_string(),
+            requirement_id: None,
+            iteration_id: None,
+            payload: json!({}),
+        };
+        assert!(!event_visible_to(&admin_event, &snap, &stranger));
+    }
 }

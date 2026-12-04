@@ -225,32 +225,38 @@ pub(crate) async fn admin_dingtalk_sync(
         let mut seen = HashSet::new();
         for org in &org_users {
             seen.insert(org.userid.clone());
+            let clean_union = crate::dingtalk::clean_opt_str(org.unionid.clone());
+            let clean_mobile = crate::dingtalk::clean_opt_str(org.mobile.clone());
+            let clean_avatar = crate::dingtalk::clean_opt_str(org.avatar.clone());
+            let clean_title = crate::dingtalk::clean_opt_str(org.title.clone());
             let existing = snapshot.users.iter().position(|user| {
-                user.dingtalk_user_id.as_deref() == Some(org.userid.as_str())
-                    || (org.unionid.is_some() && user.dingtalk_union_id == org.unionid)
-                    || (org.mobile.is_some()
-                        && !org.mobile.as_deref().unwrap_or("").is_empty()
-                        && user.mobile == org.mobile)
+                crate::dingtalk::clean_opt_str(user.dingtalk_user_id.clone()).as_deref()
+                    == Some(org.userid.as_str())
+                    || (clean_union.is_some()
+                        && crate::dingtalk::clean_opt_str(user.dingtalk_union_id.clone())
+                            == clean_union)
+                    || (clean_mobile.is_some()
+                        && crate::dingtalk::clean_opt_str(user.mobile.clone()) == clean_mobile)
             });
             if let Some(index) = existing {
                 let user = &mut snapshot.users[index];
                 user.dingtalk_user_id = Some(org.userid.clone());
-                if org.unionid.is_some() {
-                    user.dingtalk_union_id = org.unionid.clone();
+                if clean_union.is_some() {
+                    user.dingtalk_union_id = clean_union.clone();
                 }
                 // 管理员手动改过的姓名保留；离职（钉钉停用）一定会停用本地账号，
                 // 但钉钉“仍在职”不能把管理员手动停用的账号重新启用。
                 if !org.name.trim().is_empty() && !user.name_by_admin {
                     user.name = org.name.clone();
                 }
-                if org.mobile.is_some() {
-                    user.mobile = org.mobile.clone();
+                if clean_mobile.is_some() {
+                    user.mobile = clean_mobile.clone();
                 }
-                if org.avatar.is_some() {
-                    user.avatar_url = org.avatar.clone();
+                if clean_avatar.is_some() {
+                    user.avatar_url = clean_avatar.clone();
                 }
-                if org.title.is_some() {
-                    user.title = org.title.clone();
+                if clean_title.is_some() {
+                    user.title = clean_title.clone();
                 }
                 user.department_ids = org.department_ids.clone();
                 if !org.active {
@@ -276,11 +282,11 @@ pub(crate) async fn admin_dingtalk_sync(
                     onboarding_completed_at: None,
                     folder_configured: false,
                     dingtalk_user_id: Some(org.userid.clone()),
-                    dingtalk_union_id: org.unionid.clone(),
+                    dingtalk_union_id: clean_union,
                     dingtalk_open_id: None,
-                    mobile: org.mobile.clone(),
-                    avatar_url: org.avatar.clone(),
-                    title: org.title.clone(),
+                    mobile: clean_mobile,
+                    avatar_url: clean_avatar,
+                    title: clean_title,
                     department_ids: org.department_ids.clone(),
                     current_iteration_id: None,
                     current_project_id: None,

@@ -19,10 +19,20 @@ pub struct PlanClaim {
 }
 
 impl PlanClaim {
-    fn order(&self) -> (u8, String, String) {
+    fn order(&self) -> (u8, i64, String, String) {
         match self.claimed_at.as_deref().map(str::trim) {
-            Some(at) if !at.is_empty() => (0, at.to_string(), self.sort_key.clone()),
-            _ => (1, String::new(), self.sort_key.clone()),
+            Some(at) if !at.is_empty() => {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(at) {
+                    return (
+                        0,
+                        dt.timestamp_nanos_opt().unwrap_or_else(|| dt.timestamp_millis() * 1_000_000),
+                        String::new(),
+                        self.sort_key.clone(),
+                    );
+                }
+                (1, 0, at.to_string(), self.sort_key.clone())
+            }
+            _ => (2, 0, String::new(), self.sort_key.clone()),
         }
     }
 }
@@ -31,12 +41,6 @@ impl PlanClaim {
 pub struct PlannedWindow {
     pub start: Option<NaiveDate>,
     pub end: Option<NaiveDate>,
-}
-
-impl PlannedWindow {
-    pub fn is_scheduled(&self) -> bool {
-        self.start.is_some() && self.end.is_some()
-    }
 }
 
 /// 解析 `YYYY-MM-DD` 或 ISO 时间戳中的日期。
@@ -106,7 +110,8 @@ pub fn next_free_date(
     for claim in claims.iter().filter(|claim| claim.user_id == user_id) {
         if let Some(window) = windows.get(&claim.key) {
             if let Some(end) = window.end {
-                cursor = Some(add_days(end, 1));
+                let next = add_days(end, 1);
+                cursor = Some(cursor.map_or(next, |current| current.max(next)));
             }
         }
     }
@@ -166,7 +171,7 @@ mod tests {
             claim("req3|dev|web", "u1", Some(2.0), "2026-11-02T03:00:00Z"),
         ];
         let plan = plan_iteration(Some(day("2026-11-02")), &claims);
-        assert!(!plan["req2|dev|web"].is_scheduled());
+        assert!(plan["req2|dev|web"].start.is_none());
         assert_eq!(plan["req3|dev|web"].start, Some(day("2026-11-05")));
     }
 
@@ -181,7 +186,7 @@ mod tests {
     fn no_iteration_start_means_all_tbd() {
         let claims = vec![claim("req1|test", "u1", Some(2.0), "2026-11-02T01:00:00Z")];
         let plan = plan_iteration(None, &claims);
-        assert!(!plan["req1|test"].is_scheduled());
+        assert!(plan["req1|test"].start.is_none());
     }
 
     #[test]
@@ -193,6 +198,21 @@ mod tests {
         let plan = plan_iteration(Some(day("2026-11-02")), &[later, earlier]);
         assert_eq!(plan["a|dev|web"].start, Some(day("2026-11-02")));
         assert_eq!(plan["b|dev|web"].start, Some(day("2026-11-03")));
+
+        // 跨时区比较：+08:00 17:00 == UTC 09:00，早于 UTC 10:00
+        let tz_earlier = claim("k1", "u1", Some(1.0), "2026-05-01T17:00:00+08:00");
+        let utc_later = claim("k2", "u1", Some(1.0), "2026-05-01T10:00:00Z");
+        assert!(tz_earlier.order() < utc_later.order());
+    }
+
+    #[test]
+    fn next_free_date_uses_max_end_even_when_input_unsorted() {
+        let start = Some(day("2026-05-01"));
+        let claims = vec![
+            claim("late", "u1", Some(2.0), "2026-05-02T10:00:00Z"),
+            claim("early", "u1", Some(1.0), "2026-05-01T10:00:00Z"),
+        ];
+        assert_eq!(next_free_date(start, &claims, "u1"), Some(day("2026-05-04")));
     }
 
     #[test]

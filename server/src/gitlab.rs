@@ -24,19 +24,34 @@ fn gateway(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_GATEWAY, message)
 }
 
+pub(crate) fn is_valid_project_id(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn is_valid_project_path(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains("..")
+        && !trimmed.contains("://")
+        && !trimmed.chars().any(char::is_control)
+}
+
 fn project_ref(platform: &crate::models::Platform) -> Option<String> {
-    platform
+    if let Some(id) = platform
         .gitlab_project_id
         .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| value.trim().to_string())
-        .or_else(|| {
-            platform
-                .gitlab_project_path
-                .as_deref()
-                .filter(|value| !value.trim().is_empty())
-                .map(|value| url_encode(value.trim()))
-        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return is_valid_project_id(id).then(|| id.to_string());
+    }
+    platform
+        .gitlab_project_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| is_valid_project_path(value))
+        .map(url_encode)
 }
 
 use crate::dingtalk::url_encode;
@@ -170,6 +185,7 @@ pub async fn create_merge_request(
             project,
             url_encode(source)
         ))
+        .timeout(GITLAB_TIMEOUT)
         .header("PRIVATE-TOKEN", token(config))
         .send()
         .await

@@ -27,7 +27,7 @@ pub(crate) async fn read_snapshot(state: &AppState) -> Result<Snapshot, ApiError
             })?
         }
         Store::Postgres(pool) => {
-            let (_, snapshot) = crate::pg::load(pool, false).await?;
+            let (_, snapshot) = crate::pg::load(pool).await?;
             Ok(snapshot)
         }
     }
@@ -38,23 +38,174 @@ where
     T: Send,
     F: FnOnce(&mut Snapshot) -> Result<T, ApiError> + Send,
 {
-    match &state.store {
+    let (result, notices) = match &state.store {
         Store::Sqlite(db) => {
             // SQLite 写是同步阻塞 IO：block_in_place 让出 worker，避免大事务期间卡住整个运行时线程。
             let db = db.clone();
-            tokio::task::block_in_place(|| -> Result<T, ApiError> {
+            tokio::task::block_in_place(|| -> Result<(T, Vec<crate::dingtalk::WorkNotice>), ApiError> {
                 let mut conn = db.lock().map_err(|_| {
                     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "服务端状态锁失效")
                 })?;
                 let mut snapshot = db::load_snapshot(&conn)?;
                 let result = action(&mut snapshot)?;
+                let notices = std::mem::take(&mut snapshot.pending_work_notices);
                 let tx = conn.transaction()?;
-                db::save_snapshot(&tx, &mut snapshot)?;
+                let post_commit_deletes = db::save_snapshot_collect_deletes(&tx, &mut snapshot)?;
                 tx.commit()?;
-                Ok(result)
-            })
+                db::cleanup_blob_files(post_commit_deletes);
+                Ok((result, notices))
+            })?
         }
-        Store::Postgres(pool) => crate::pg::mutate(pool, action).await,
+        Store::Postgres(pool) => crate::pg::mutate(pool, action).await?,
+    };
+    state.enqueue_work_notices(notices);
+    state.notify_event();
+    Ok(result)
+}
+
+pub(crate) async fn list_users(state: &AppState) -> Result<Vec<crate::models::User>, ApiError> {
+    match &state.store {
+        Store::Sqlite(_) => with_sqlite_blocking(state, |conn| Ok(db::list_users(conn)?)).await,
+        Store::Postgres(pool) => crate::pg::list_users(pool).await,
+    }
+}
+
+pub(crate) async fn read_state_bundle(
+    state: &AppState,
+    user_id: &str,
+) -> Result<(Snapshot, Vec<Notification>, i64, i64), ApiError> {
+    match &state.store {
+        Store::Sqlite(_) => {
+            let user_id = user_id.to_string();
+            with_sqlite_blocking(state, move |conn| {
+                Ok(db::read_state_bundle(conn, &user_id)?)
+            })
+            .await
+        }
+        Store::Postgres(pool) => crate::pg::read_state_bundle(pool, user_id).await,
+    }
+}
+
+pub(crate) async fn select_project(
+    state: &AppState,
+    user_id: &str,
+    project_id: &str,
+) -> Result<crate::models::Project, ApiError> {
+    let (project, _rev) = match &state.store {
+        Store::Sqlite(_) => {
+            let user_id = user_id.to_string();
+            let project_id = project_id.to_string();
+            with_sqlite_blocking(state, move |conn| {
+                db::select_project_row(conn, &user_id, &project_id)
+            })
+            .await?
+        }
+        Store::Postgres(pool) => crate::pg::select_project_row(pool, user_id, project_id).await?,
+    };
+    state.notify_event();
+    Ok(project)
+}
+
+pub(crate) async fn select_iteration(
+    state: &AppState,
+    user_id: &str,
+    reference: &str,
+) -> Result<crate::models::Iteration, ApiError> {
+    let (iteration, _rev) = match &state.store {
+        Store::Sqlite(_) => {
+            let user_id = user_id.to_string();
+            let reference = reference.to_string();
+            with_sqlite_blocking(state, move |conn| {
+                db::select_iteration_row(conn, &user_id, &reference)
+            })
+            .await?
+        }
+        Store::Postgres(pool) => crate::pg::select_iteration_row(pool, user_id, reference).await?,
+    };
+    state.notify_event();
+    Ok(iteration)
+}
+
+pub(crate) async fn record_skill_use(
+    state: &AppState,
+    actor: &crate::models::User,
+    skill_id: &str,
+) -> Result<u64, ApiError> {
+    match &state.store {
+        Store::Sqlite(_) => {
+            let actor = actor.clone();
+            let skill_id = skill_id.to_string();
+            with_sqlite_blocking(state, move |conn| {
+                db::record_skill_use_row(conn, &actor, &skill_id)
+            })
+            .await
+        }
+        Store::Postgres(pool) => crate::pg::record_skill_use_row(pool, actor, skill_id).await,
+    }
+}
+
+pub(crate) async fn update_requirement_document(
+    state: &AppState,
+    actor: &crate::models::User,
+    reference: &str,
+    input: crate::domain::DocumentInput,
+) -> Result<crate::models::Requirement, ApiError> {
+    let (req, notices) = match &state.store {
+        Store::Sqlite(_) => {
+            let actor = actor.clone();
+            let reference = reference.to_string();
+            with_sqlite_blocking(state, move |conn| {
+                db::update_requirement_document_row(conn, &actor, &reference, input)
+            })
+            .await?
+        }
+        Store::Postgres(pool) => {
+            crate::pg::update_requirement_document_row(pool, actor, reference, input).await?
+        }
+    };
+    state.enqueue_work_notices(notices);
+    state.notify_event();
+    Ok(req)
+}
+
+pub(crate) async fn mutate_webhook_delivery<F>(
+    state: &AppState,
+    delivery: &str,
+    action: F,
+) -> Result<Option<serde_json::Value>, ApiError>
+where
+    F: FnOnce(&mut Snapshot) -> Result<serde_json::Value, ApiError> + Send + 'static,
+{
+    let outcome = match &state.store {
+        Store::Sqlite(db) => {
+            let db = db.clone();
+            let delivery = delivery.to_string();
+            tokio::task::block_in_place(|| {
+                let mut conn = db.lock().map_err(|_| {
+                    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "服务端状态锁失效")
+                })?;
+                db::mutate_webhook_delivery_row(&mut conn, &delivery, action)
+            })?
+        }
+        Store::Postgres(pool) => crate::pg::mutate_webhook_delivery_row(pool, delivery, action).await?,
+    };
+    match outcome {
+        Some((value, notices)) => {
+            state.enqueue_work_notices(notices);
+            state.notify_event();
+            Ok(Some(value))
+        }
+        None => Ok(None),
+    }
+}
+
+pub(crate) async fn artifact_content(state: &AppState, id: &str) -> Result<Option<String>, ApiError> {
+    match &state.store {
+        Store::Sqlite(_) => {
+            let id = id.to_string();
+            with_sqlite_blocking(state, move |conn| Ok(db::artifact_content(conn, &id)?)).await
+        }
+        Store::Postgres(pool) => crate::pg::artifact_content(pool, id).await,
     }
 }
 

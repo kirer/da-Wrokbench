@@ -82,7 +82,9 @@ T_DEV="$(login zhaoliu)"
 T_SUNBA="$(login sunba)"
 T_QA="$(login qianqi)"
 T_DESIGN="$(login wangwu)"
-check_eq "${T_LISI:+set}" "set" "产品、负责人、管理员、开发、测试、设计均已登录"
+for tok_var in T_LISI T_ZS T_ADMIN T_DEV T_SUNBA T_QA T_DESIGN; do
+  check_eq "${!tok_var:+set}" "set" "$tok_var 登录成功"
+done
 
 echo "== 基线迭代 =="
 # 先切回 S11，避免上一次运行把当前迭代留在 S12/S99。
@@ -169,7 +171,7 @@ check_json '.requirement.testPlannedStartDate != null' "测试按迭代开始日
 
 # 排期从迭代开始日按人串行排下来，开工日不一定是迭代第一天；按实际开工日 +2 天反推 3 人天。
 DEV_START="$(jq -r '.requirement.devTasks[] | select(.platformId=="trade-server") | .plannedStartDate' "$BODY_FILE")"
-DEV_END="$(date -d "$DEV_START +2 day" +%F)"
+DEV_END="$(node -e 'const d=new Date(process.argv[1]+"T12:00:00Z");d.setUTCDate(d.getUTCDate()+2);console.log(d.toISOString().slice(0,10))' "$DEV_START")"
 expect 200 -X POST "$BASE/requirements/$REQ_ID/work-plan" -H "$(auth "$T_DEV")" \
   -H 'content-type: application/json' -d "{\"kind\":\"dev\",\"platformId\":\"trade-server\",\"endDate\":\"$DEV_END\"}"
 check_eq "$(jq -r '.requirement.devTasks[] | select(.platformId=="trade-server") | .estimateDays' "$BODY_FILE")" "3" "按结束日期反推工期"

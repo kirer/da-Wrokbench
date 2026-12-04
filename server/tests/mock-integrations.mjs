@@ -70,6 +70,27 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/topapi/message/corpconversation/asyncsend_v2') {
     return send(res, 200, { errcode: 0, errmsg: 'ok', task_id: 1001 })
   }
+  if (url.pathname === '/v1.0/oauth2/userAccessToken' && req.method === 'POST') {
+    if (!body.code || String(body.code).trim() === '') {
+      return send(res, 400, { code: 'InvalidCode', message: 'missing code' })
+    }
+    const token = body.code === 'oauth-empty-code' ? 'mock-oauth-empty-token' : 'mock-oauth-access-token'
+    return send(res, 200, { accessToken: token, expireIn: 7200 })
+  }
+  if (url.pathname === '/v1.0/contact/users/me' && req.method === 'GET') {
+    const accessToken = req.headers['x-acs-dingtalk-access-token'] || ''
+    if (!accessToken) return send(res, 401, { code: 'Unauthorized', message: 'missing token' })
+    if (accessToken === 'mock-oauth-empty-token') {
+      return send(res, 200, { unionId: '', openId: 'mock-open-empty', mobile: '', nick: '未匹配成员' })
+    }
+    return send(res, 200, {
+      unionId: 'mock-union-lead-1',
+      openId: 'mock-open-lead-1',
+      mobile: '13800000001',
+      nick: '钉钉负责人',
+      avatarUrl: 'https://example.com/avatar.png',
+    })
+  }
 
   // ---- GitLab API ----
   const branchMatch = /^\/api\/v4\/projects\/([^/]+)\/repository\/branches$/.exec(url.pathname)

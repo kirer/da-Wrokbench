@@ -203,19 +203,25 @@ fn similar_requirements(snap: &Snapshot, query: &str, exclude: &str, limit: usiz
                 && requirement.status != STATUS_CREATE_FAILED
         })
     };
-    // 文档频率：每个候选需求把标题/摘要/正文的词合并成一篇「文档」，用于算 IDF。
+    // 文档频率：每条候选需求只分词一次，同时用于 IDF 统计与相似度打分。
     let mut df: HashMap<String, f64> = HashMap::new();
     let mut doc_count = 0f64;
+    let mut tokenized: Vec<(&Requirement, HashSet<String>, HashSet<String>, HashSet<String>)> =
+        Vec::new();
     for requirement in eligible() {
         doc_count += 1.0;
-        let mut doc = terms(&requirement.title);
-        doc.extend(terms(&requirement.document.summary));
-        doc.extend(terms(&requirement.document.body));
+        let title_terms = terms(&requirement.title);
+        let summary_terms = terms(&requirement.document.summary);
+        let body_terms = terms(&requirement.document.body);
         for term in &query_terms {
-            if doc.contains(term) {
+            if title_terms.contains(term)
+                || summary_terms.contains(term)
+                || body_terms.contains(term)
+            {
                 *df.entry(term.clone()).or_insert(0.0) += 1.0;
             }
         }
+        tokenized.push((requirement, title_terms, summary_terms, body_terms));
     }
     let idf: HashMap<String, f64> = query_terms
         .iter()
@@ -224,10 +230,11 @@ fn similar_requirements(snap: &Snapshot, query: &str, exclude: &str, limit: usiz
             (term.clone(), ((doc_count + 1.0) / (freq + 1.0)).ln() + 1.0)
         })
         .collect();
-    let mut scored: Vec<(f64, &Requirement)> = eligible()
-        .filter_map(|requirement| {
-            let score = score_requirement(requirement, &query_terms, &idf);
-            (score > 0.0).then_some((score, requirement))
+    let mut scored: Vec<(f64, &Requirement)> = tokenized
+        .iter()
+        .filter_map(|(requirement, title_terms, summary_terms, body_terms)| {
+            let score = score_terms(title_terms, summary_terms, body_terms, &query_terms, &idf);
+            (score > 0.0).then_some((score, *requirement))
         })
         .collect();
     scored.sort_by(|a, b| {
@@ -313,14 +320,13 @@ fn contributors(snap: &Snapshot, requirement: &Requirement) -> Vec<Value> {
     result
 }
 
-fn score_requirement(
-    requirement: &Requirement,
+fn score_terms(
+    title: &HashSet<String>,
+    summary: &HashSet<String>,
+    body: &HashSet<String>,
     query: &HashSet<String>,
     idf: &HashMap<String, f64>,
 ) -> f64 {
-    let title = terms(&requirement.title);
-    let summary = terms(&requirement.document.summary);
-    let body = terms(&requirement.document.body);
     query
         .iter()
         .map(|term| {

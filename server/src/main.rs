@@ -158,12 +158,20 @@ async fn main() {
         dingtalk_oauth_base: env_value("DINGTALK_OAUTH_BASE", "https://api.dingtalk.com")
             .trim_end_matches('/')
             .to_string(),
-        dingtalk_default_roles: env_value("DINGTALK_DEFAULT_ROLES", "dev")
-            .split(',')
-            .map(str::trim)
-            .filter(|item| !item.is_empty())
-            .map(String::from)
-            .collect(),
+        dingtalk_default_roles: {
+            let parsed: Vec<String> = env_value("DINGTALK_DEFAULT_ROLES", "dev")
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty() && domain::valid_role(item))
+                .map(String::from)
+                .collect();
+            if parsed.is_empty() {
+                tracing::warn!("DINGTALK_DEFAULT_ROLES 不含有效角色，已回退为 [\"dev\"]");
+                vec!["dev".to_string()]
+            } else {
+                parsed
+            }
+        },
         dingtalk_sync_root_dept: env_value("DINGTALK_SYNC_ROOT_DEPT", "1")
             .parse()
             .unwrap_or(1),
@@ -188,10 +196,14 @@ async fn main() {
         allow_remote_internal,
     };
 
-    if config.dingtalk_work_notify {
-        dingtalk::init_notifier(std::sync::Arc::new(config.clone()));
+    let work_notifier = if config.dingtalk_work_notify {
         tracing::info!("钉钉工作通知已启用");
-    }
+        Some(std::sync::Arc::new(dingtalk::WorkNotifier::new(
+            std::sync::Arc::new(config.clone()),
+        )))
+    } else {
+        None
+    };
 
     let state = if let Some(url) = database_url {
         let pool = pg::open(&url).unwrap_or_else(|error| panic!("{error}"));
@@ -199,17 +211,18 @@ async fn main() {
             .await
             .unwrap_or_else(|error| panic!("{error}"));
         tracing::info!("database backend: postgres");
-        AppState::new_postgres(pool, config)
+        AppState::new_postgres(pool, config, work_notifier)
     } else {
         let conn = db::open(&database_path).unwrap_or_else(|error| {
             panic!("打开数据库 {database_path} 失败：{error}");
         });
         tracing::info!("database backend: sqlite ({database_path})");
-        AppState::new_sqlite(conn, config)
+        AppState::new_sqlite(conn, config, work_notifier)
     };
 
     state.warm_revoked().await;
-    let mut app = api::router(state);
+    let bg_tasks = state.spawn_background_tasks();
+    let mut app = api::router(state.clone());
     if !allowed_origins.is_empty() {
         let origins: Vec<HeaderValue> = allowed_origins
             .iter()
@@ -219,8 +232,13 @@ async fn main() {
             .allow_origin(AllowOrigin::list(origins))
             // 路由里有 DELETE（删除需求/附件/会话），跨域部署时必须放行。
             .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
-            .expose_headers([header::CONTENT_TYPE]);
+            .allow_headers([
+                header::AUTHORIZATION,
+                header::CONTENT_TYPE,
+                header::ACCEPT,
+                header::IF_NONE_MATCH,
+            ])
+            .expose_headers([header::CONTENT_TYPE, header::ETAG]);
         app = app.layer(cors);
         tracing::info!("CORS allowlist: {}", allowed_origins.join(", "));
     }
@@ -246,7 +264,7 @@ async fn main() {
             HeaderName::from_static("content-security-policy"),
             HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'; base-uri 'none'"),
         ))
-        .layer(SetResponseHeaderLayer::overriding(
+        .layer(SetResponseHeaderLayer::if_not_present(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
         ))
@@ -277,6 +295,10 @@ async fn main() {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .expect("server exit");
+    for handle in bg_tasks {
+        handle.abort();
+    }
+    state.shutdown().await;
 }
 
 async fn shutdown_signal() {

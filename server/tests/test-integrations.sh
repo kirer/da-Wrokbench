@@ -46,11 +46,13 @@ login() {
 }
 auth() { printf 'authorization: Bearer %s' "$1"; }
 
-wait_http() {
-  local url="$1" tries=60
+wait_for_request() {
+  local path="$1" tries=25
   for _ in $(seq 1 "$tries"); do
-    if curl -s -o /dev/null -w '%{http_code}' "$url" | grep -q '^200$'; then return 0; fi
-    sleep 0.25
+    local count
+    count="$(curl -s "$MOCK/__requests" | jq --arg p "$path" '[.[] | select(.path==$p)] | length')"
+    if [ "${count:-0}" -ge 1 ]; then return 0; fi
+    sleep 0.2
   done
   return 1
 }
@@ -60,7 +62,8 @@ MOCK_PORT="$MOCK_PORT" node tests/mock-integrations.mjs >"$TMP_DIR/mock.log" 2>&
 MOCK_PID=$!
 APP_ENV=development PORT="$PORT" DATABASE_PATH="$TMP_DIR/workbench.db" \
   DINGTALK_CLIENT_ID=test-client DINGTALK_CLIENT_SECRET=test-secret \
-  DINGTALK_AGENT_ID=123 DINGTALK_WORK_NOTIFY=1 DINGTALK_API_BASE="$MOCK" \
+  DINGTALK_AGENT_ID=123 DINGTALK_WORK_NOTIFY=1 DINGTALK_API_BASE="$MOCK" DINGTALK_OAUTH_BASE="$MOCK" \
+  WORKBENCH_PUBLISH_GATE=1 \
   GITLAB_BASE_URL="$MOCK" GITLAB_TOKEN=test-gitlab-token \
   GITLAB_WEBHOOK_SECRET=test-hook-secret \
   "$BIN" >"$TMP_DIR/server.log" 2>&1 &
@@ -101,7 +104,7 @@ expect 200 -X POST "$BASE/requirements/$RID/submit" -H "$(auth "$TL")" \
 check "提交即发布" "$(jq -r .requirement.status "$BODY_FILE")" "published"
 check "发布后纳入本期" "$(jq -r .requirement.inScope "$BODY_FILE")" "true"
 check "发布时不预设开发任务" "$(jq -r '.requirement.devTasks | length' "$BODY_FILE")" "0"
-sleep 1
+wait_for_request "/topapi/message/corpconversation/asyncsend_v2" || true
 # 发布后通知能认领的人：同步进来的钉钉设计 / 开发各一条，负责人不在认领角色里。
 NOTICE_USERS="$(curl -s "$MOCK/__requests" | jq -r '[.[] | select(.path=="/topapi/message/corpconversation/asyncsend_v2") | .body.userid_list] | sort | join(",")')"
 check "钉钉工作通知发给设计与开发" "$NOTICE_USERS" "mock-design-1,mock-dev-1"
@@ -143,12 +146,39 @@ MR_CALLS="$(curl -s "$MOCK/__requests" | jq '[.[] | select(.path=="/api/v4/proje
 check "GitLab 创建 MR 已调用" "$MR_CALLS" "1"
 expect 200 -X POST "$BASE/webhooks/gitlab" -H 'content-type: application/json' \
   -H 'x-gitlab-token: test-hook-secret' \
+  -H 'x-gitlab-event-uuid: hook-uuid-1' \
   -d "{\"object_kind\":\"pipeline\",\"project\":{\"id\":123,\"path_with_namespace\":\"trade/trade-server\"},\"object_attributes\":{\"ref\":\"$BRANCH\",\"status\":\"failed\",\"url\":\"http://gitlab.mock/pipelines/99\"}}"
 check "Webhook 命中开发任务" "$(jq -r .updated "$BODY_FILE")" "true"
 WEBHOOK_STATUS="$(curl -s "$BASE/state" -H "$(auth "$TA")" | jq -r --arg rid "$RID" '.requirements[] | select(.id==$rid) | .devTasks[] | select(.platformId=="trade-server") | .pipelineStatus')"
 check "Webhook 回写流水线状态" "$WEBHOOK_STATUS" "failed"
+expect 200 -X POST "$BASE/webhooks/gitlab" -H 'content-type: application/json' \
+  -H 'x-gitlab-token: test-hook-secret' \
+  -H 'x-gitlab-event-uuid: hook-uuid-1' \
+  -d "{\"object_kind\":\"pipeline\",\"project\":{\"id\":123,\"path_with_namespace\":\"trade/trade-server\"},\"object_attributes\":{\"ref\":\"$BRANCH\",\"status\":\"success\",\"url\":\"http://gitlab.mock/pipelines/100\"}}"
+check "Webhook 重复 UUID 早退" "$(jq -r .duplicated "$BODY_FILE")" "true"
+WEBHOOK_STATUS_AFTER="$(curl -s "$BASE/state" -H "$(auth "$TA")" | jq -r --arg rid "$RID" '.requirements[] | select(.id==$rid) | .devTasks[] | select(.platformId=="trade-server") | .pipelineStatus')"
+check "Webhook 重复投递不覆盖流水线状态" "$WEBHOOK_STATUS_AFTER" "failed"
 expect 401 -X POST "$BASE/webhooks/gitlab" -H 'content-type: application/json' \
   -H 'x-gitlab-token: wrong-secret' -d '{"object_kind":"pipeline","object_attributes":{"ref":"x","status":"failed"}}'
+
+echo "== 钉钉 OAuth 换票与 JWT 吊销 =="
+expect 200 -X POST "$BASE/admin/users/$SYNCED" -H "$(auth "$TA")" \
+  -H 'content-type: application/json' -d '{"dingtalkUnionid":"mock-union-lead-1","mobile":"13800000001"}'
+expect 200 -X POST "$BASE/auth/dingtalk/exchange" -H 'content-type: application/json' \
+  -d '{"code":"oauth-ok-code","redirectUri":"http://127.0.0.1:3212/callback"}'
+OAUTH_TOKEN="$(jq -r .token "$BODY_FILE")"
+check "钉钉 OAuth 换票返回 JWT" "$([ -n "$OAUTH_TOKEN" ] && [ "$OAUTH_TOKEN" != "null" ] && echo yes)" "yes"
+expect 200 "$BASE/state" -H "$(auth "$OAUTH_TOKEN")"
+expect 200 -X POST "$BASE/auth/logout" -H "$(auth "$OAUTH_TOKEN")" -H 'content-type: application/json' -d '{}'
+expect 401 "$BASE/state" -H "$(auth "$OAUTH_TOKEN")"
+
+echo "== 发布门禁（WORKBENCH_PUBLISH_GATE=1） =="
+expect 200 -X POST "$BASE/requirements/$RID/test-start" -H "$(auth "$TQ")" -H 'content-type: application/json' -d '{}'
+expect 200 -X POST "$BASE/requirements/$RID/test-pass" -H "$(auth "$TQ")" -H 'content-type: application/json' -d '{"note":"ok"}'
+expect 409 -X POST "$BASE/requirements/$RID/freeze" -H "$(auth "$TA")" -H 'content-type: application/json' -d '{}'
+expect 200 -X POST "$BASE/requirements/$RID/document" -H "$(auth "$TL")" \
+  -H 'content-type: application/json' -d '{"acceptanceCriteria":"1. 集成验收通过"}'
+expect 200 -X POST "$BASE/requirements/$RID/freeze" -H "$(auth "$TA")" -H 'content-type: application/json' -d '{}'
 
 echo
 if [ "$fail" -gt 0 ]; then

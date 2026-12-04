@@ -50,12 +50,16 @@ pub async fn track_metrics(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use std::sync::atomic::Ordering;
-    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
-    // SSE 等长连接不按「一次请求耗时」统计，否则客户端断开就会误报慢请求。
-    let is_stream = request.uri().path().ends_with("/events/stream");
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let is_metrics = path == "/metrics";
+    let is_stream = path.ends_with("/events/stream");
+    if !is_metrics {
+        state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    }
     let started = std::time::Instant::now();
     let response = next.run(request).await;
-    if !is_stream {
+    if !is_metrics && !is_stream {
         let elapsed_ms = started.elapsed().as_millis() as u64;
         state
             .metrics
@@ -64,13 +68,15 @@ pub async fn track_metrics(
         if elapsed_ms > slow_threshold_ms() {
             state.metrics.slow_requests.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
-                "慢请求：{} ms（阈值 {} ms）",
+                "慢请求：{} {} {} ms（阈值 {} ms）",
+                method,
+                path,
                 elapsed_ms,
                 slow_threshold_ms()
             );
         }
     }
-    if response.status().is_server_error() {
+    if !is_metrics && response.status().is_server_error() {
         state
             .metrics
             .errors
@@ -79,8 +85,38 @@ pub async fn track_metrics(
     response
 }
 
-pub async fn scrape(State(state): State<AppState>) -> impl axum::response::IntoResponse {
+pub async fn scrape(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
     use std::sync::atomic::Ordering;
+    let (parts, _) = request.into_parts();
+    let is_loopback = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| crate::api::is_loopback_ip(info.0.ip()))
+        .unwrap_or(false);
+    let internal_ok = parts
+        .headers
+        .get("x-workbench-internal-token")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|token| {
+            !token.is_empty() && crate::api::constant_time_eq(token, &state.config.internal_token)
+        });
+    let admin_ok = if !is_loopback && !internal_ok {
+        crate::api::bearer_admin_authorized(&parts, &state).await
+    } else {
+        false
+    };
+    if !is_loopback && !internal_ok && !admin_ok {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({ "error": "仅限本机回环、内部令牌或管理员访问 /metrics" })),
+        )
+            .into_response();
+    }
+
     let requests = state.metrics.requests.load(Ordering::Relaxed);
     let errors = state.metrics.errors.load(Ordering::Relaxed);
     let duration = state.metrics.duration_ms_sum.load(Ordering::Relaxed);
@@ -110,4 +146,5 @@ pub async fn scrape(State(state): State<AppState>) -> impl axum::response::IntoR
         )],
         body,
     )
+        .into_response()
 }

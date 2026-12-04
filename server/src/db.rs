@@ -1,3 +1,4 @@
+use crate::domain::ApiError;
 use crate::models::*;
 use crate::seed;
 use rusqlite::{params, Connection};
@@ -26,9 +27,19 @@ pub struct Snapshot {
     pub pending_events: Vec<EventDraft>,
     #[serde(default)]
     pub pending_notifications: Vec<NotificationDraft>,
-    /// 附件/设计稿正文。元数据在 Requirement.artifacts，这里只保存实际内容。
-    #[serde(default)]
-    pub artifact_contents: Vec<ArtifactContent>,
+    /// 本次事务待标记为已读的通知 `(user_id, requirement_id)`（写后清空）。
+    #[serde(skip)]
+    pub pending_read_notifications: Vec<(String, String)>,
+    /// 本次事务待外发的钉钉工作通知，仅在事务提交成功后由调用方入队（写后清空）。
+    #[serde(skip)]
+    pub pending_work_notices: Vec<crate::dingtalk::WorkNotice>,
+    /// 本次事务新增或覆盖的附件正文（写后清空）。
+    /// alias = "artifact_contents" 用于兼容旧版 PG 单行 JSONB 迁移。
+    #[serde(default, alias = "artifact_contents", skip_serializing)]
+    pub pending_artifact_writes: Vec<ArtifactContent>,
+    /// 本次事务待删除的附件 ID（写后清空）。
+    #[serde(skip)]
+    pub pending_artifact_deletes: Vec<String>,
     /// 全局修订号：每次成功保存 +1，用于 /state 的 ETag/增量判断。
     #[serde(default)]
     pub revision: i64,
@@ -37,10 +48,6 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn user(&self, id: &str) -> Option<&User> {
         self.users.iter().find(|user| user.id == id)
-    }
-
-    pub fn active_user(&self, id: &str) -> Option<&User> {
-        self.users.iter().find(|user| user.id == id && user.active)
     }
 
     pub fn iteration(&self, id: &str) -> Option<&Iteration> {
@@ -190,7 +197,7 @@ impl Snapshot {
         }
         let dingtalk_user_id = self
             .user(user_id)
-            .and_then(|user| user.dingtalk_user_id.clone());
+            .and_then(|user| crate::dingtalk::clean_opt_str(user.dingtalk_user_id.clone()));
         self.pending_notifications.push(NotificationDraft {
             user_id: user_id.to_string(),
             kind: kind.to_string(),
@@ -199,7 +206,7 @@ impl Snapshot {
             body: body.to_string(),
         });
         if let Some(userid) = dingtalk_user_id {
-            crate::dingtalk::enqueue(crate::dingtalk::WorkNotice {
+            self.pending_work_notices.push(crate::dingtalk::WorkNotice {
                 userid,
                 title: title.to_string(),
                 body: body.to_string(),
@@ -208,7 +215,7 @@ impl Snapshot {
     }
 
     /// 用户完成与某需求相关的动作后，把该需求发给他的未读提醒标记为已读，
-    /// 避免通知中心积压过期待办；还没落库的待发提醒也一并撤掉。
+    /// 避免通知中心积压过期待办；还没落库的待发提醒也一并撤掉，并记录待落库的已读更新。
     pub fn mark_requirement_notifications_read(&mut self, user_id: &str, requirement_id: &str) {
         for item in self.notifications.iter_mut() {
             if item.user_id == user_id
@@ -221,6 +228,14 @@ impl Snapshot {
         self.pending_notifications.retain(|item| {
             !(item.user_id == user_id && item.requirement_id.as_deref() == Some(requirement_id))
         });
+        if !self
+            .pending_read_notifications
+            .iter()
+            .any(|(u, r)| u == user_id && r == requirement_id)
+        {
+            self.pending_read_notifications
+                .push((user_id.to_string(), requirement_id.to_string()));
+        }
     }
 }
 
@@ -395,7 +410,10 @@ pub fn seed_snapshot() -> Snapshot {
                 },
             )
             .collect(),
-        artifact_contents: Vec::new(),
+        pending_read_notifications: Vec::new(),
+        pending_work_notices: Vec::new(),
+        pending_artifact_writes: Vec::new(),
+        pending_artifact_deletes: Vec::new(),
         revision: 0,
     }
 }
@@ -512,37 +530,42 @@ pub(crate) fn blob_safe_name(id: &str) -> String {
         .collect()
 }
 
-fn load_artifacts(
-    conn: &Connection,
-    blob: Option<&Path>,
-) -> rusqlite::Result<Vec<ArtifactContent>> {
-    let mut statement = conn.prepare("SELECT id, data FROM artifact_contents")?;
-    let rows = statement.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (id, data) = row?;
-        if let Some(dir) = blob {
-            if let Ok(marker) = serde_json::from_str::<Value>(&data) {
-                if let Some(name) = marker.get("blob").and_then(Value::as_str) {
-                    let path = dir.join(name);
-                    let content = std::fs::read_to_string(&path).unwrap_or_default();
-                    out.push(ArtifactContent { id, content });
-                    continue;
-                }
+pub(crate) fn write_blob_atomic(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".tmp-{}-{}", name, uuid::Uuid::new_v4()));
+    if let Err(error) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&tmp, dir.join(name)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(crate) fn cleanup_blob_files(paths: Vec<std::path::PathBuf>) {
+    for path in paths {
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("删除外置附件文件失败（{}）：{error}", path.display());
             }
         }
-        out.push(parse::<ArtifactContent>(data)?);
     }
-    Ok(out)
 }
 
 pub(crate) fn hash_str(value: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    value.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    // 确定性 64 位 FNV-1a 哈希：避免 std::collections::hash_map::DefaultHasher 跨版本或进程漂移。
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in value.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
 }
 
 /// 按内容哈希增量 upsert 一张 (id,data,hash) 表：未变化的行整体跳过，减少写放大。
@@ -598,25 +621,18 @@ fn load_rows<T: DeserializeOwned>(conn: &Connection, table: &str) -> rusqlite::R
     Ok(out)
 }
 
-/// 只读接口用：不加载附件正文。正文可能很大，/state 每次轮询都读一遍纯属浪费。
-/// 写路径必须用 [`load_snapshot`]：保存时按快照做差集，缺了正文会把附件行删掉。
+/// 只读/写路径均不把附件正文加载进 Snapshot；正文按 id 单独单行读写。
 pub fn load_snapshot_without_contents(conn: &Connection) -> rusqlite::Result<Snapshot> {
-    let mut snapshot = load_snapshot_inner(conn, false, blob_dir().as_deref())?;
+    let mut snapshot = load_snapshot_inner(conn)?;
     snapshot.ensure_projects();
     Ok(snapshot)
 }
 
 pub fn load_snapshot(conn: &Connection) -> rusqlite::Result<Snapshot> {
-    let mut snapshot = load_snapshot_inner(conn, true, blob_dir().as_deref())?;
-    snapshot.ensure_projects();
-    Ok(snapshot)
+    load_snapshot_without_contents(conn)
 }
 
-fn load_snapshot_inner(
-    conn: &Connection,
-    with_contents: bool,
-    blob: Option<&Path>,
-) -> rusqlite::Result<Snapshot> {
+fn load_snapshot_inner(conn: &Connection) -> rusqlite::Result<Snapshot> {
     let mut snapshot = Snapshot {
         users: load_rows(conn, "users")?,
         groups: load_rows(conn, "platform_groups")?,
@@ -629,11 +645,10 @@ fn load_snapshot_inner(
         notifications: Vec::new(),
         pending_events: Vec::new(),
         pending_notifications: Vec::new(),
-        artifact_contents: if with_contents {
-            load_artifacts(conn, blob)?
-        } else {
-            Vec::new()
-        },
+        pending_read_notifications: Vec::new(),
+        pending_work_notices: Vec::new(),
+        pending_artifact_writes: Vec::new(),
+        pending_artifact_deletes: Vec::new(),
         revision: 0,
     };
     snapshot.revision = conn
@@ -648,8 +663,16 @@ fn load_snapshot_inner(
     Ok(snapshot)
 }
 
-/// 按 id 读取单个附件正文，配合 [`load_snapshot_without_contents`] 使用。
+/// 按 id 读取单个附件正文；外置 Blob 损坏或缺失时显式返回错误，不静默回空串。
 pub fn artifact_content(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
+    artifact_content_with_blob(conn, id, blob_dir().as_deref())
+}
+
+fn artifact_content_with_blob(
+    conn: &Connection,
+    id: &str,
+    blob: Option<&Path>,
+) -> rusqlite::Result<Option<String>> {
     use rusqlite::OptionalExtension;
     let raw: Option<String> = conn
         .query_row(
@@ -658,26 +681,35 @@ pub fn artifact_content(conn: &Connection, id: &str) -> rusqlite::Result<Option<
             |row| row.get(0),
         )
         .optional()?;
-    Ok(raw.and_then(|data| {
-        if let Some(dir) = blob_dir() {
-            if let Ok(marker) = serde_json::from_str::<Value>(&data) {
-                if let Some(name) = marker.get("blob").and_then(Value::as_str) {
-                    return std::fs::read_to_string(dir.join(name)).ok();
-                }
-            }
+    let Some(data) = raw else {
+        return Ok(None);
+    };
+    if let Ok(marker) = serde_json::from_str::<Value>(&data) {
+        if let Some(name) = marker.get("blob").and_then(Value::as_str) {
+            let dir = blob.ok_or_else(|| {
+                rusqlite::Error::InvalidParameterName(
+                    "附件正文存储在外部对象目录，但未配置 WORKBENCH_BLOB_DIR".to_string(),
+                )
+            })?;
+            let safe_name = blob_safe_name(name);
+            let content = std::fs::read_to_string(dir.join(safe_name)).map_err(|error| {
+                rusqlite::Error::InvalidParameterName(format!("读取附件对象文件失败：{error}"))
+            })?;
+            return Ok(Some(content));
         }
-        serde_json::from_str::<ArtifactContent>(&data)
-            .ok()
-            .map(|content| content.content)
-    }))
+    }
+    let parsed = parse::<ArtifactContent>(data)?;
+    Ok(Some(parsed.content))
 }
 
 // SQLite 后端按快照重建数据，但增量保存不会自动删除已经不在快照里的行。
 // 需求删除后要把需求行、通知和附件正文一起删掉，否则重启后会被重新加载回来。
+// 待删除的外置 Blob 文件路径延后到事务 COMMIT 成功后再删。
 fn delete_removed_requirements(
     conn: &Connection,
     snapshot: &Snapshot,
     blob: Option<&Path>,
+    post_commit_deletes: &mut Vec<std::path::PathBuf>,
 ) -> rusqlite::Result<()> {
     let keep: std::collections::HashSet<&str> = snapshot
         .requirements
@@ -714,7 +746,7 @@ fn delete_removed_requirements(
                         params![&artifact.id],
                     )?;
                     if let Some(dir) = blob {
-                        let _ = std::fs::remove_file(dir.join(blob_safe_name(&artifact.id)));
+                        post_commit_deletes.push(dir.join(blob_safe_name(&artifact.id)));
                     }
                 }
             }
@@ -729,6 +761,15 @@ fn delete_removed_requirements(
 }
 
 pub fn save_snapshot(conn: &Connection, snapshot: &mut Snapshot) -> rusqlite::Result<()> {
+    let deletes = save_snapshot_with_blob(conn, snapshot, blob_dir().as_deref())?;
+    cleanup_blob_files(deletes);
+    Ok(())
+}
+
+pub(crate) fn save_snapshot_collect_deletes(
+    conn: &Connection,
+    snapshot: &mut Snapshot,
+) -> rusqlite::Result<Vec<std::path::PathBuf>> {
     save_snapshot_with_blob(conn, snapshot, blob_dir().as_deref())
 }
 
@@ -736,8 +777,9 @@ fn save_snapshot_with_blob(
     conn: &Connection,
     snapshot: &mut Snapshot,
     blob: Option<&Path>,
-) -> rusqlite::Result<()> {
-    delete_removed_requirements(conn, snapshot, blob)?;
+) -> rusqlite::Result<Vec<std::path::PathBuf>> {
+    let mut post_commit_deletes = Vec::new();
+    delete_removed_requirements(conn, snapshot, blob, &mut post_commit_deletes)?;
     // 每次成功保存全局修订号 +1，/state 用它做 ETag 判断内容是否变化。
     snapshot.revision += 1;
     save_hashed(conn, "users", &snapshot.users, |item| item.id.as_str())?;
@@ -801,49 +843,26 @@ fn save_snapshot_with_blob(
         )?;
     }
     save_hashed(conn, "skills", &snapshot.skills, |item| item.id.as_str())?;
-    // 按 artifact_contents 的当前快照做差集同步：
-    // 1. 删除已被单独 delete_artifact 移出快照的正文行，避免重启复活或膨胀；
-    // 2. 跳过库里已存在的 UUID 行（附件正文创建后不可变），避免每次普通保存全量重写大文件。
-    let keep_artifacts: std::collections::HashSet<&str> = snapshot
-        .artifact_contents
-        .iter()
-        .map(|artifact| artifact.id.as_str())
-        .collect();
-    let mut existing_artifacts = std::collections::HashSet::new();
-    {
-        let mut statement = conn.prepare("SELECT id FROM artifact_contents")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        for row in rows {
-            existing_artifacts.insert(row?);
+    // 按本次事务产生的附件增量队列单行读写：彻底脱离全表扫描与全量加载。
+    for deleted_id in snapshot.pending_artifact_deletes.drain(..) {
+        conn.execute(
+            "DELETE FROM artifact_contents WHERE id = ?1",
+            params![&deleted_id],
+        )?;
+        if let Some(dir) = blob {
+            post_commit_deletes.push(dir.join(blob_safe_name(&deleted_id)));
         }
     }
-    for existing_id in &existing_artifacts {
-        if !keep_artifacts.contains(existing_id.as_str()) {
-            conn.execute(
-                "DELETE FROM artifact_contents WHERE id = ?1",
-                params![existing_id],
-            )?;
-            if let Some(dir) = blob {
-                let _ = std::fs::remove_file(dir.join(blob_safe_name(existing_id)));
-            }
-        }
-    }
-    for artifact in &snapshot.artifact_contents {
-        if existing_artifacts.contains(&artifact.id) {
-            continue;
-        }
+    for artifact in snapshot.pending_artifact_writes.drain(..) {
         let data = match blob {
             Some(dir) => {
                 let name = blob_safe_name(&artifact.id);
-                std::fs::create_dir_all(dir).map_err(|error| {
-                    rusqlite::Error::InvalidParameterName(format!("创建对象目录失败：{error}"))
-                })?;
-                std::fs::write(dir.join(&name), artifact.content.as_bytes()).map_err(|error| {
+                write_blob_atomic(dir, &name, artifact.content.as_bytes()).map_err(|error| {
                     rusqlite::Error::InvalidParameterName(format!("写对象文件失败：{error}"))
                 })?;
                 serde_json::json!({ "blob": name }).to_string()
             }
-            None => serde_json::to_string(artifact).unwrap_or_default(),
+            None => serde_json::to_string(&artifact).unwrap_or_default(),
         };
         conn.execute(
             "INSERT INTO artifact_contents(id, data) VALUES(?1, ?2)
@@ -879,6 +898,12 @@ fn save_snapshot_with_blob(
             ],
         )?;
     }
+    for (user_id, requirement_id) in snapshot.pending_read_notifications.drain(..) {
+        conn.execute(
+            "UPDATE notifications SET read = 1 WHERE user_id = ?1 AND requirement_id = ?2 AND read = 0",
+            params![user_id, requirement_id],
+        )?;
+    }
     for notification in snapshot.pending_notifications.drain(..) {
         conn.execute(
             "INSERT INTO notifications(user_id, at, type, requirement_id, title, body, read)
@@ -899,7 +924,7 @@ fn save_snapshot_with_blob(
         params![snapshot.revision.to_string()],
     )?;
     prune_append_only_tables(conn)?;
-    Ok(())
+    Ok(post_commit_deletes)
 }
 
 /// 追加型表只增不减，跑久了会一直变大。按行数上限删最老的：
@@ -949,16 +974,264 @@ pub fn find_user(conn: &Connection, id: &str) -> rusqlite::Result<Option<User>> 
     Ok(raw.and_then(|json| serde_json::from_str::<User>(&json).ok()))
 }
 
-pub fn has_webhook_delivery(conn: &Connection, delivery: &str) -> rusqlite::Result<bool> {
-    if delivery.is_empty() {
-        return Ok(false);
+pub fn list_users(conn: &Connection) -> rusqlite::Result<Vec<User>> {
+    load_rows(conn, "users")
+}
+
+pub fn select_project_row(
+    conn: &Connection,
+    user_id: &str,
+    project_id: &str,
+) -> Result<(Project, i64), ApiError> {
+    use rusqlite::OptionalExtension;
+    let proj_raw: Option<String> = conn
+        .query_row(
+            "SELECT data FROM projects WHERE id = ?1",
+            params![project_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(crate::domain::ApiError::from)?;
+    let Some(proj_raw) = proj_raw else {
+        return Err(crate::domain::ApiError::not_found("项目不存在"));
+    };
+    let project: Project = serde_json::from_str(&proj_raw)
+        .map_err(|e| crate::domain::ApiError::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("解析项目失败：{e}")))?;
+    if project.archived {
+        return Err(crate::domain::ApiError::conflict("项目已归档，无法设为当前项目"));
     }
-    let exists: i64 = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM webhook_deliveries WHERE delivery = ?1)",
-        params![delivery],
-        |row| row.get(0),
-    )?;
-    Ok(exists != 0)
+    let mut user = find_user(conn, user_id)
+        .map_err(crate::domain::ApiError::from)?
+        .ok_or_else(|| crate::domain::ApiError::not_found("用户不存在"))?;
+    let iterations: Vec<Iteration> = load_rows(conn, "iterations").map_err(crate::domain::ApiError::from)?;
+    let same_project = user
+        .current_iteration_id
+        .as_deref()
+        .and_then(|id| iterations.iter().find(|item| item.id == id))
+        .filter(|iteration| {
+            !iteration.archived && iteration.project_id.as_deref() == Some(project.id.as_str())
+        })
+        .is_some();
+    user.current_project_id = Some(project.id.clone());
+    if !same_project {
+        user.current_iteration_id = iterations
+            .iter()
+            .filter(|iteration| {
+                !iteration.archived && iteration.project_id.as_deref() == Some(project.id.as_str())
+            })
+            .max_by(|left, right| left.code.cmp(&right.code))
+            .map(|iteration| iteration.id.clone());
+    }
+    let data = serde_json::to_string(&user).unwrap_or_default();
+    let hash = hash_str(&data);
+    conn.execute(
+        "UPDATE users SET data = ?1, hash = ?2 WHERE id = ?3",
+        params![data, hash, user.id],
+    )
+    .map_err(crate::domain::ApiError::from)?;
+    let next_rev = revision(conn).map_err(crate::domain::ApiError::from)? + 1;
+    conn.execute(
+        "INSERT INTO workbench_meta(key, value) VALUES('revision', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![next_rev.to_string()],
+    )
+    .map_err(crate::domain::ApiError::from)?;
+    Ok((project, next_rev))
+}
+
+pub fn select_iteration_row(
+    conn: &Connection,
+    user_id: &str,
+    reference: &str,
+) -> Result<(Iteration, i64), ApiError> {
+    let iterations: Vec<Iteration> = load_rows(conn, "iterations").map_err(crate::domain::ApiError::from)?;
+    let iteration = iterations
+        .iter()
+        .find(|item| item.id == reference || item.code.eq_ignore_ascii_case(reference))
+        .cloned()
+        .ok_or_else(|| crate::domain::ApiError::not_found("迭代不存在"))?;
+    if iteration.archived {
+        return Err(crate::domain::ApiError::conflict("迭代已归档，无法设为当前迭代"));
+    }
+    let mut user = find_user(conn, user_id)
+        .map_err(crate::domain::ApiError::from)?
+        .ok_or_else(|| crate::domain::ApiError::not_found("用户不存在"))?;
+    user.current_iteration_id = Some(iteration.id.clone());
+    if iteration.project_id.is_some() {
+        user.current_project_id = iteration.project_id.clone();
+    }
+    let data = serde_json::to_string(&user).unwrap_or_default();
+    let hash = hash_str(&data);
+    conn.execute(
+        "UPDATE users SET data = ?1, hash = ?2 WHERE id = ?3",
+        params![data, hash, user.id],
+    )
+    .map_err(crate::domain::ApiError::from)?;
+    let next_rev = revision(conn).map_err(crate::domain::ApiError::from)? + 1;
+    conn.execute(
+        "INSERT INTO workbench_meta(key, value) VALUES('revision', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![next_rev.to_string()],
+    )
+    .map_err(crate::domain::ApiError::from)?;
+    Ok((iteration, next_rev))
+}
+
+pub fn record_skill_use_row(conn: &Connection, actor: &User, skill_id: &str) -> Result<u64, ApiError> {
+    use rusqlite::OptionalExtension;
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT data FROM skills WHERE id = ?1",
+            params![skill_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(crate::domain::ApiError::from)?;
+    let Some(raw) = raw else {
+        return Err(crate::domain::ApiError::not_found("技能不存在"));
+    };
+    let mut skill: Skill = serde_json::from_str(&raw)
+        .map_err(|e| crate::domain::ApiError::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("解析技能失败：{e}")))?;
+    if !crate::domain::skill_visible_to(&skill, actor) {
+        return Err(crate::domain::ApiError::not_found("技能不存在"));
+    }
+    skill.usage_count = skill.usage_count.saturating_add(1);
+    let data = serde_json::to_string(&skill).unwrap_or_default();
+    let hash = hash_str(&data);
+    conn.execute(
+        "UPDATE skills SET data = ?1, hash = ?2 WHERE id = ?3",
+        params![data, hash, skill.id],
+    )
+    .map_err(crate::domain::ApiError::from)?;
+    Ok(skill.usage_count)
+}
+
+pub fn update_requirement_document_row(
+    conn: &Connection,
+    actor: &User,
+    reference: &str,
+    input: crate::domain::DocumentInput,
+) -> Result<(Requirement, Vec<crate::dingtalk::WorkNotice>), ApiError> {
+    let mut statement = conn
+        .prepare("SELECT id, data, hash FROM requirements")
+        .map_err(crate::domain::ApiError::from)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(crate::domain::ApiError::from)?;
+    let mut target: Option<(Requirement, Option<String>)> = None;
+    for row in rows {
+        let (_id, data_raw, old_hash) = row.map_err(crate::domain::ApiError::from)?;
+        if let Ok(req) = serde_json::from_str::<Requirement>(&data_raw) {
+            if req.id == reference || req.code == reference {
+                target = Some((req, old_hash));
+                break;
+            }
+        }
+    }
+    let (mut req, old_hash) = target.ok_or_else(|| crate::domain::ApiError::not_found("需求不存在"))?;
+    let (event, notifications) = crate::domain::apply_document_update(&mut req, actor, input)?;
+    let data = serde_json::to_string(&req).unwrap_or_default();
+    let new_hash = hash_str(&data);
+    let affected = match old_hash {
+        Some(prev) => conn
+            .execute(
+                "UPDATE requirements SET data = ?1, updated_at = ?2, hash = ?3 WHERE id = ?4 AND (hash IS NULL OR hash = ?5)",
+                params![data, req.updated_at, new_hash, req.id, prev],
+            )
+            .map_err(crate::domain::ApiError::from)?,
+        None => conn
+            .execute(
+                "UPDATE requirements SET data = ?1, updated_at = ?2, hash = ?3 WHERE id = ?4 AND hash IS NULL",
+                params![data, req.updated_at, new_hash, req.id],
+            )
+            .map_err(crate::domain::ApiError::from)?,
+    };
+    if affected == 0 {
+        return Err(crate::domain::ApiError::conflict("需求已被并发修改，请重试"));
+    }
+    let now = crate::now_iso();
+    conn.execute(
+        "INSERT INTO events(at, actor_id, type, requirement_id, iteration_id, payload)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            now,
+            event.actor_id,
+            event.kind,
+            event.requirement_id,
+            event.iteration_id,
+            event.payload.to_string()
+        ],
+    )
+    .map_err(crate::domain::ApiError::from)?;
+    for notification in notifications {
+        conn.execute(
+            "INSERT INTO notifications(user_id, at, type, requirement_id, title, body, read)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            params![
+                notification.user_id,
+                now,
+                notification.kind,
+                notification.requirement_id,
+                notification.title,
+                notification.body
+            ],
+        )
+        .map_err(crate::domain::ApiError::from)?;
+    }
+    let next_rev = revision(conn).map_err(crate::domain::ApiError::from)? + 1;
+    conn.execute(
+        "INSERT INTO workbench_meta(key, value) VALUES('revision', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![next_rev.to_string()],
+    )
+    .map_err(crate::domain::ApiError::from)?;
+    Ok((req, Vec::new()))
+}
+
+pub fn read_state_bundle(
+    conn: &Connection,
+    user_id: &str,
+) -> rusqlite::Result<(Snapshot, Vec<Notification>, i64, i64)> {
+    let snapshot = load_snapshot_without_contents(conn)?;
+    let notifications = notifications_for(conn, user_id, 500)?;
+    let (unread, latest) = notification_watermark(conn, user_id)?;
+    Ok((snapshot, notifications, unread, latest))
+}
+
+pub fn mutate_webhook_delivery_row<F>(
+    conn: &mut Connection,
+    delivery: &str,
+    action: F,
+) -> Result<Option<(Value, Vec<crate::dingtalk::WorkNotice>)>, ApiError>
+where
+    F: FnOnce(&mut Snapshot) -> Result<Value, ApiError>,
+{
+    let tx = conn.transaction().map_err(crate::domain::ApiError::from)?;
+    if !delivery.is_empty() {
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO webhook_deliveries(delivery, seen_at) VALUES(?1, ?2)",
+                params![delivery, crate::now_iso()],
+            )
+            .map_err(crate::domain::ApiError::from)?;
+        if inserted == 0 {
+            tx.commit().map_err(crate::domain::ApiError::from)?;
+            return Ok(None);
+        }
+    }
+    let mut snapshot = load_snapshot(&tx).map_err(crate::domain::ApiError::from)?;
+    let value = action(&mut snapshot)?;
+    let notices = std::mem::take(&mut snapshot.pending_work_notices);
+    let deletes = save_snapshot_collect_deletes(&tx, &mut snapshot).map_err(crate::domain::ApiError::from)?;
+    tx.commit().map_err(crate::domain::ApiError::from)?;
+    cleanup_blob_files(deletes);
+    Ok(Some((value, notices)))
 }
 
 /// 启动时把已吊销的 token 读进内存，重启后旧 token 不会复活。
@@ -1121,11 +1394,12 @@ mod blob_tests {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
         let mut snap = seed_snapshot();
-        snap.artifact_contents.push(ArtifactContent {
+        snap.pending_artifact_writes.push(ArtifactContent {
             id: "art-x".to_string(),
             content: "hello-blob".to_string(),
         });
-        save_snapshot_with_blob(&conn, &mut snap, Some(&dir)).unwrap();
+        let deletes = save_snapshot_with_blob(&conn, &mut snap, Some(&dir)).unwrap();
+        cleanup_blob_files(deletes);
         // 数据库里不应再存正文，只存 blob 引用。
         let raw: String = conn
             .query_row(
@@ -1136,16 +1410,45 @@ mod blob_tests {
             .unwrap();
         assert!(!raw.contains("hello-blob"), "正文不应写进数据库: {raw}");
         assert!(raw.contains("blob"), "应写入 blob 引用: {raw}");
-        // 从文件读回正文。
-        let loaded = load_snapshot_inner(&conn, true, Some(&dir)).unwrap();
-        let content = loaded
-            .artifact_contents
-            .iter()
-            .find(|item| item.id == "art-x")
+        // 写后队列应清空，后续无关保存既不删除也不重写该附件。
+        assert!(snap.pending_artifact_writes.is_empty());
+        let deletes2 = save_snapshot_with_blob(&conn, &mut snap, Some(&dir)).unwrap();
+        cleanup_blob_files(deletes2);
+        // 从单行接口读回正文。
+        let content = artifact_content_with_blob(&conn, "art-x", Some(&dir))
             .unwrap()
-            .content
-            .clone();
+            .unwrap();
         assert_eq!(content, "hello-blob");
+
+        // 模拟 Blob 文件被外部误删：读取应显式返回错误而非静默空串。
+        std::fs::remove_file(dir.join("art-x")).unwrap();
+        let err = artifact_content_with_blob(&conn, "art-x", Some(&dir)).unwrap_err();
+        assert!(err.to_string().contains("读取附件对象文件失败"), "{err}");
+
+        // 事务回滚时，已在磁盘上的 Blob 文件不会被误删。
+        let mut conn2 = Connection::open_in_memory().unwrap();
+        init_schema(&conn2).unwrap();
+        let mut snap2 = seed_snapshot();
+        snap2.pending_artifact_writes.push(ArtifactContent {
+            id: "art-keep".to_string(),
+            content: "keep-me".to_string(),
+        });
+        let d = save_snapshot_with_blob(&conn2, &mut snap2, Some(&dir)).unwrap();
+        cleanup_blob_files(d);
+        {
+            let tx = conn2.transaction().unwrap();
+            snap2.pending_artifact_deletes.push("art-keep".to_string());
+            let _pending_deletes = save_snapshot_with_blob(&tx, &mut snap2, Some(&dir)).unwrap();
+            // 故意不 commit 且不调用 cleanup_blob_files，让 tx Drop 回滚。
+        }
+        assert!(dir.join("art-keep").exists(), "事务回滚后 Blob 文件必须保留");
+        assert_eq!(
+            artifact_content_with_blob(&conn2, "art-keep", Some(&dir))
+                .unwrap()
+                .as_deref(),
+            Some("keep-me")
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1166,5 +1469,103 @@ mod blob_tests {
         // 读回仍正常。
         let loaded = load_snapshot(&conn).unwrap();
         assert_eq!(loaded.requirements.len(), snap.requirements.len());
+    }
+
+    #[test]
+    fn single_row_ops_select_project_iteration_skill_and_doc() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let mut snap = seed_snapshot();
+        save_snapshot_with_blob(&conn, &mut snap, None).unwrap();
+
+        let actor = snap.users[0].clone();
+        let project_id = snap.projects[0].id.clone();
+        let iter_id = snap.iterations[0].id.clone();
+        let rev_before = read_state_bundle(&conn, &actor.id).unwrap().3;
+
+        let (project, _) = select_project_row(&conn, &actor.id, &project_id).unwrap();
+        assert_eq!(project.id, project_id);
+
+        let (iteration, _) = select_iteration_row(&conn, &actor.id, &iter_id).unwrap();
+        assert_eq!(iteration.id, iter_id);
+
+        // 隐身或不存在的技能返回 404，且不推进 state_revision
+        assert!(record_skill_use_row(&conn, &actor, "nonexistent-skill").is_err());
+        if let Some(skill) = snap.skills.first() {
+            let count = record_skill_use_row(&conn, &actor, &skill.id).unwrap();
+            assert_eq!(count, skill.usage_count + 1);
+            let rev_after = read_state_bundle(&conn, &actor.id).unwrap().3;
+            assert_eq!(rev_after, rev_before);
+        }
+
+        // 单行更新需求文档
+        let req_id = snap.requirements[0].id.clone();
+        let owner = snap
+            .users
+            .iter()
+            .find(|u| u.id == snap.requirements[0].owner_id)
+            .cloned()
+            .unwrap_or_else(|| actor.clone());
+        let (updated, _) = update_requirement_document_row(
+            &conn,
+            &owner,
+            &req_id,
+            crate::domain::DocumentInput {
+                summary: Some("单行更新摘要".to_string()),
+                acceptance_criteria: None,
+                body: None,
+                expected_version: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.document.summary, "单行更新摘要");
+    }
+
+    #[test]
+    fn mark_requirement_notifications_read_and_read_state_bundle_work() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let mut snap = seed_snapshot();
+        let uid = snap.users[0].id.clone();
+        let req_id = snap.requirements[0].id.clone();
+        snap.notify(&uid, "req.updated", Some(&req_id), "title", "body");
+        save_snapshot_with_blob(&conn, &mut snap, None).unwrap();
+
+        let bundle = read_state_bundle(&conn, &uid).unwrap();
+        assert!(bundle.2 >= 1);
+
+        let mut snap2 = load_snapshot(&conn).unwrap();
+        snap2.mark_requirement_notifications_read(&uid, &req_id);
+        save_snapshot_with_blob(&conn, &mut snap2, None).unwrap();
+        assert_eq!(unread_notifications(&conn, &uid).unwrap(), 0);
+    }
+
+    #[test]
+    fn mutate_webhook_delivery_row_dedups_and_short_circuits() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let mut snap = seed_snapshot();
+        save_snapshot_with_blob(&conn, &mut snap, None).unwrap();
+
+        let first = mutate_webhook_delivery_row(&mut conn, "deliv-1", |_snap| {
+            Ok(serde_json::json!({ "ok": true }))
+        })
+        .unwrap();
+        assert!(first.is_some());
+
+        let mut called = false;
+        let second = mutate_webhook_delivery_row(&mut conn, "deliv-1", |_snap| {
+            called = true;
+            Ok(serde_json::json!({ "ok": true }))
+        })
+        .unwrap();
+        assert!(second.is_none());
+        assert!(!called);
+    }
+
+    #[test]
+    fn hash_str_is_deterministic_fnv1a() {
+        assert_eq!(hash_str("hello-workbench"), hash_str("hello-workbench"));
+        assert_ne!(hash_str("hello-workbench"), hash_str("hello-workbench-2"));
     }
 }
