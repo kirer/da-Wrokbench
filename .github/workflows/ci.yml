@@ -45,9 +45,14 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: 服务端单元测试
         run: cargo test --locked
-      - name: 客户端语法检查
+      - name: 客户端语法与契约检查
         working-directory: plugin
         run: npm run check
+      - name: 前端构建产物防漂移校验
+        working-directory: .
+        run: |
+          node plugin/build.mjs
+          git diff --exit-code plugin/client.js
       - name: BFF 单元测试
         working-directory: plugin
         run: npm run test:unit
@@ -57,9 +62,15 @@ jobs:
           SERVER_PID=$!
           trap 'kill $SERVER_PID 2>/dev/null || true; wait $SERVER_PID 2>/dev/null || true' EXIT
           for i in $(seq 1 60); do
+            if ! kill -0 $SERVER_PID 2>/dev/null; then
+              echo "workbench-server exited prematurely"
+              wait $SERVER_PID || true
+              exit 1
+            fi
             curl -sf http://127.0.0.1:3210/health >/dev/null && break
             sleep 0.5
           done
+          curl -sf http://127.0.0.1:3210/health >/dev/null
           BASE=http://127.0.0.1:3210 bash tests/test-api.sh
       - name: Host BFF 回归
         working-directory: .
@@ -71,9 +82,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: server-test-logs
-          path: |
-            server/test-results/
-            server/target/debug/dsh-workbench-server
+          path: server/test-results/
 
   plugin-package:
     name: 插件打包冒烟
@@ -88,6 +97,66 @@ jobs:
           node-version: 22
       - run: npm pack --dry-run
       - run: node --check client.canvas.js
+
+  server-postgres:
+    name: PostgreSQL 集成测试
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: workbench
+          POSTGRES_USER: workbench
+          POSTGRES_PASSWORD: workbench
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U workbench -d workbench"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - name: 运行 Postgres 单元测试与 ignored 用例
+        env:
+          TEST_DATABASE_URL: postgres://workbench:workbench@127.0.0.1:5432/workbench
+        run: |
+          cargo test --locked
+          cargo test --locked -- --ignored
+
+  cross-platform-plugin:
+    name: 跨平台插件检查与 Host BFF (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 插件契约与语法检查
+        working-directory: plugin
+        run: npm run check
+      - name: BFF 单元测试
+        working-directory: plugin
+        run: npm run test:unit
+      - name: 构建服务端并运行 Host BFF 回归
+        run: |
+          cargo build --manifest-path server/Cargo.toml --locked
+          node tests/host-bff.mjs
 
   docker:
     name: Docker 镜像构建
