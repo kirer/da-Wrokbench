@@ -1,0 +1,14 @@
+.git
+.idea
+.claude
+.env
+.env.*
+!.env.example
+node_modules
+server/target
+runtime
+dist
+reviews
+*.db
+*.db-shm
+*.db-wal

@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: ${DOCKER_REGISTRY_PREFIX:-}postgres:16-alpine
     container_name: dsh-workbench-postgres
     restart: unless-stopped
     environment:
@@ -18,7 +18,11 @@ services:
   workbench-server:
     build:
       context: ./server
-    image: dsh-workbench-server:0.1.0
+      args:
+        DOCKER_REGISTRY_PREFIX: ${DOCKER_REGISTRY_PREFIX:-}
+        APT_MIRROR: ${APT_MIRROR:-mirrors.aliyun.com}
+        CARGO_REGISTRY_MIRROR: ${CARGO_REGISTRY_MIRROR:-rsproxy.cn}
+    image: dsh-workbench-server:0.1.0-kiri
     container_name: dsh-workbench-server
     restart: unless-stopped
     depends_on:
@@ -26,7 +30,7 @@ services:
         condition: service_healthy
     # 只发布到宿主机回环地址，局域网无法直接访问。
     ports:
-      - "127.0.0.1:${WORKBENCH_PORT:-3210}:3210"
+      - "127.0.0.1:${WORKBENCH_PORT:-3310}:3210"
     environment:
       APP_ENV: ${APP_ENV:-development}
       PORT: "3210"
@@ -42,7 +46,6 @@ services:
       # DSH 宿主从宿主机经回环端口访问容器，容器看到的来源是 Docker 网关而非 127.0.0.1；
       # 因此需要允许非回环来源携带内部令牌。端口本身只绑定 127.0.0.1。
       WORKBENCH_INTERNAL_ALLOW_REMOTE: "1"
-      WORKBENCH_COOKIE_SECURE: ${WORKBENCH_COOKIE_SECURE:-}
       DINGTALK_CLIENT_ID: ${DINGTALK_CLIENT_ID:-}
       DINGTALK_CLIENT_SECRET: ${DINGTALK_CLIENT_SECRET:-}
       DINGTALK_AGENT_ID: ${DINGTALK_AGENT_ID:-}
@@ -56,7 +59,21 @@ services:
       GITLAB_TOKEN: ${GITLAB_TOKEN:-}
       GITLAB_WEBHOOK_SECRET: ${GITLAB_WEBHOOK_SECRET:-}
       GITLAB_DEFAULT_BRANCH: ${GITLAB_DEFAULT_BRANCH:-main}
+      GITLAB_BRANCH_TEMPLATE: ${GITLAB_BRANCH_TEMPLATE:-}
+      WORKBENCH_TRUSTED_PROXIES: ${WORKBENCH_TRUSTED_PROXIES:-}
+      WORKBENCH_PUBLISH_GATE: ${WORKBENCH_PUBLISH_GATE:-0}
+      WORKBENCH_SLOW_MS: ${WORKBENCH_SLOW_MS:-1000}
+      WORKBENCH_BLOB_DIR: ${WORKBENCH_BLOB_DIR:-}
       RUST_LOG: ${RUST_LOG:-dsh_workbench_server=info,tower_http=info}
+    volumes:
+      - workbench-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3210/health || exit 1"]
       interval: 15s
@@ -64,5 +81,62 @@ services:
       retries: 5
       start_period: 15s
 
+  dsh-web:
+    build:
+      context: .
+      dockerfile: docker/dsh-web/Dockerfile
+      args:
+        DSH_VERSION: ${DSH_VERSION:-0.2.2-rc.5}
+        DOCKER_REGISTRY_PREFIX: ${DOCKER_REGISTRY_PREFIX:-}
+        APT_MIRROR: ${APT_MIRROR:-mirrors.aliyun.com}
+    image: dsh-workbench-web:0.1.0
+    container_name: dsh-workbench-web
+    restart: unless-stopped
+    depends_on:
+      workbench-server:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${DSH_WEB_PORT:-8090}:8080"
+    environment:
+      HOME: /data/home
+      DSH_HOME: /data/dsh-home
+      XDG_CACHE_HOME: /data/.cache
+      XDG_DATA_HOME: /data/.local/share
+      XDG_STATE_HOME: /data/.local/state
+      PNPM_HOME: /data/pnpm
+      NPM_CONFIG_REGISTRY: https://registry.npmmirror.com
+      DSH_WEB_PORT: ${DSH_WEB_PORT:-8090}
+      DSH_WORKBENCH_BASE: /data/workbench
+      DSH_WORKBENCH_PER_USER_DIRS: "1"
+      WORKBENCH_SERVER_URL: http://workbench-server:3210
+      WORKBENCH_PUBLIC_URL: http://127.0.0.1:${DSH_WEB_PORT:-8090}
+      WORKBENCH_INTERNAL_TOKEN: ${WORKBENCH_INTERNAL_TOKEN:?请在 .env 中设置该变量（见 .env.example）}
+      APP_ENV: ${APP_ENV:-development}
+      WORKBENCH_ALLOW_REMOTE_BFF: "1"
+      # 画布随机预览端口只在容器内监听；浏览器改走工作台同源的打包预览。
+      WORKBENCH_REMOTE_PREVIEW: "1"
+      # 模型凭据由 Kiri 容器环境注入，不写入镜像或仓库。
+      MAGPIE_GATEWAY_KEY: ${MAGPIE_GATEWAY_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+    volumes:
+      - dsh-web-data:/data
+    # 不挂载仓库、宿主机 DSH_HOME 或任何用户目录。
+    read_only: true
+    tmpfs:
+      # DSH 的原生插件加载器会先把 .node 复制到临时目录再 require；Kiri 默认 noexec，
+      # 必须显式允许执行，否则启动即报 No usable native binding。
+      - /tmp:exec,size=512m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      # DSH 拒绝通配绑定，实际监听容器网卡地址而不是 127.0.0.1。
+      test: ["CMD-SHELL", "node -e \"fetch('http://' + require('child_process').execSync('hostname -i').toString().trim().split(/ +/)[0] + ':8080/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\""]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 90s
+
 volumes:
   workbench-pg:
+  workbench-data:
+  dsh-web-data:

@@ -17,3 +17,5 @@ node_modules/
 # 本机凭据
 .local/
 .env
+.env.*
+!.env.example

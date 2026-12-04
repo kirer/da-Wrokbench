@@ -38,7 +38,41 @@ docker compose up -d --build
 环境变量见 [`.env.example`](.env.example)；完整的测试准备与验收步骤见
 [`TESTING.md`](TESTING.md)。
 
-### 2. 安装并启动插件
+### 容器测试（Kiri / Docker）
+
+完整的部署、认证、测试和排障步骤见 [Kiri 容器测试指南](docs/Kiri容器测试指南.md)。
+Kiri 支持 `docker compose`，可直接在本仓库启动完整测试环境：
+
+```bash
+cp .env.example .env
+# 在 .env 填入 POSTGRES_PASSWORD、WORKBENCH_AUTH_SECRET、WORKBENCH_INTERNAL_TOKEN
+docker compose up -d --build
+```
+
+- Rust 团队服务端：`http://127.0.0.1:3310/health`（Postgres 数据在 `workbench-pg` 卷）。
+- DSH 网页端：`http://127.0.0.1:8090`（版本默认 `0.2.2-rc.5`，可用 `.env` 的 `DSH_VERSION` 覆盖）。
+- 网页端的 profile、插件、会话和用户需求目录全部保存在容器内 `dsh-web-data:/data` 卷；
+  不挂载宿主机的 `~/.dsh`、仓库目录或用户目录。需要换插件时修改代码并重新构建：
+  `docker compose build dsh-web && docker compose up -d dsh-web`，已有会话保留。
+- 开启多人测试后，各内置用户的默认顶级目录为 `/data/workbench/<用户 id>`（例如
+  `/data/workbench/lisi`、`/data/workbench/wangwu`），用户在设置里显式配置的目录仍优先。
+- **首次打开或重启容器后**，先查看带启动 token 的访问地址：`docker compose logs dsh-web`，
+  找到 `dsh web:` 行并用浏览器打开完整地址。该地址含凭据，只应发给预期测试人员。
+  浏览器通过它交换认证 Cookie 后，才可直接访问 `http://127.0.0.1:8090`；直接访问根路径
+  出现 `dsh web authentication required` 表示尚未认证，并非服务故障。两个回环地址均在信任列表中。
+- `/tmp` 使用 `exec` 临时挂载：DSH 会把原生插件复制到临时目录后加载，Kiri 默认的
+  `noexec` 会导致网页端启动失败。
+- 冒烟测试（启动、后端健康、网页端认证、插件健康、8 用户目录与卷边界）：
+  `bash tools/test-containers.sh`。
+- Rust 单元测试也在容器内运行：
+  `docker build --target test --build-arg DOCKER_REGISTRY_PREFIX=docker.m.daocloud.io/library/ -t dsh-workbench-server:test server`，
+  然后 `docker run --rm dsh-workbench-server:test`。
+- 全部停止：`docker compose down`；不要加 `-v`，除非明确要清空测试数据。
+- 如果本机无法直连 Docker Hub，可在 `.env` 设置 `DOCKER_REGISTRY_PREFIX=docker.m.daocloud.io/library/`；
+  后端构建镜像、Node 与 Postgres 基础镜像都会使用该前缀。默认留空。
+- 构建默认使用阿里云 Debian 源和 rsproxy Rust 源；可用 `APT_MIRROR`、`CARGO_REGISTRY_MIRROR` 覆盖。
+
+### 2. 安装并启动插件（桌面 / 非容器）
 
 ```bash
 REPO_ROOT="$(git rev-parse --show-toplevel)"
@@ -61,7 +95,7 @@ DeepSeek Harness 桌面端加载的是 `~/.dsh/profiles/desktop`：把上面的 
 ### 3. 登录与测试员工
 
 Mock 模式在登录页直接点员工进入，然后完成首次引导（默认身份、负责平台、本机顶级文件夹）。
-种子员工固定 8 人：
+种子员工固定 8 人（容器测试时顶级目录为 `/data/workbench/<用户 id>`）：
 
 | 员工 | 角色 | 负责平台 |
 | --- | --- | --- |
