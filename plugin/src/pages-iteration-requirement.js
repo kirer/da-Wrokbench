@@ -24,6 +24,17 @@
       }
     }
 
+    // 同一个人已有任一角色 / 开发端认领记录后，不再展示新的认领入口。
+    // 这里同时作为需求页的统一资格门禁，避免只过滤当前端后仍出现加号卡片。
+    function canClaimRequirementRole(requirement, user) {
+      if (!user || (requirement.versions ?? []).length === 0) return false
+      if (['creating', 'create_failed', 'draft', 'frozen', 'released', 'done', 'cancelled'].includes(requirement.status)) return false
+      const userId = user.id
+      return !(requirement.designerId === userId
+        || requirement.testerId === userId
+        || (requirement.devTasks ?? []).some(task => task.assigneeId === userId))
+    }
+
     function requirementsProgress(requirements) {
       if (requirements.length === 0) return 0
       const score = requirements.reduce((sum, item) => sum + requirementWeight(item.status), 0)
@@ -200,7 +211,7 @@
                     const inScope = requirements.filter(item => item.inScope !== false).length
                     return h('tr', {
                       key: iteration.id,
-                      className: index === 0 ? 'active' : '',
+                      className: iteration.id === state.iteration?.id ? 'active' : '',
                       onClick: () => onOpen(iteration.id),
                     },
                       h('td', { className: 'td-code' }, iteration.code),
@@ -208,7 +219,7 @@
                         h('a', {
                           className: 'rk',
                           href: '#',
-                          onClick: event => { event.preventDefault(); onOpen(iteration.id) },
+                          onClick: event => { event.preventDefault(); event.stopPropagation(); onOpen(iteration.id) },
                         }, iteration.name),
                       ),
                       h('td', null, h(DesignChip, { tone: phaseChipTone(phase), glyph: phase === '已封板' ? '✓' : phase === '规划中' ? '○' : '◐' }, phase)),
@@ -525,7 +536,7 @@
             h('div', { className: 'head-meta' },
               h('span', { className: 'it' }, '负责人 ', h('span', { className: 'assignee' },
                 h(Avatar, { name: owner?.name ?? iteration.ownerId }), h('b', null, owner?.name ?? iteration.ownerId))),
-              h('span', { className: 'it' }, h(DesignIcon, { name: 'lock', size: 13 }), `范围锁定 · ${inScope.length} 需求`),
+              h('span', { className: 'it' }, h(DesignIcon, { name: iteration.status === 'planning' ? 'clock' : 'lock', size: 13 }), `${iteration.status === 'planning' ? '规划中' : '范围锁定'} · ${inScope.length} 需求`),
               h('span', { className: 'it' }, h(DesignIcon, { name: 'calendar', size: 13 }), `${iteration.startDate || '待定'} → ${iteration.endDate || '待定'}`),
             ),
           ),
@@ -548,26 +559,33 @@
                     h('span', null, '设计、开发、测试认领并填了工期后，这里会自动排出行；同一个人串行、不同人并行。'))
                 : h('div', { className: 'timeline' },
                     schedule.rows.map(row => {
-                      // 行背景带：本行已排期 claim 的最早开始 → 最晚结束。
-                      const dated = row.claims.filter(claim => claim.start !== null && claim.end !== null)
+                      // 行背景带：本行已排期 claim 的最早开始 → 最晚结束；有日期的任务按不重叠区间分轨。
+                      const dated = row.claims
+                        .filter(claim => claim.start !== null && claim.end !== null)
+                        .slice()
+                        .sort((a, b) => a.start.getTime() - b.start.getTime())
+                      const laneEnds = []
+                      const placed = dated.map((claim) => {
+                        let lane = laneEnds.findIndex(endMs => endMs < claim.start.getTime())
+                        if (lane < 0) {
+                          lane = laneEnds.length
+                          laneEnds.push(claim.end.getTime())
+                        } else {
+                          laneEnds[lane] = claim.end.getTime()
+                        }
+                        return { claim, lane }
+                      })
                       const bandLeft = dated.length === 0 ? null : schedulePct(scheduleWin, new Date(Math.min(...dated.map(claim => claim.start.getTime()))), false)
                       const bandRight = dated.length === 0 ? null : schedulePct(scheduleWin, new Date(Math.max(...dated.map(claim => claim.end.getTime()))), true)
                       const tbd = row.claims.filter(claim => claim.start === null)
+                      const trackHeight = Math.max(1, laneEnds.length) * 26
                       return h('div', { className: 'tl-row', key: row.key },
                         h('div', { className: 'tl-name' }, row.label),
-                        h('div', { className: 'tl-track' },
+                        h('div', { className: 'tl-track', style: { minHeight: `${trackHeight}px` } },
                           bandLeft !== null && bandRight !== null && bandRight > bandLeft
                             ? h('span', { className: 'tl-band', style: { left: `${bandLeft}%`, width: `${bandRight - bandLeft}%` } })
                             : null,
-                          row.claims.map(claim => {
-                            if (claim.start === null || claim.end === null) {
-                              return h('span', {
-                                className: 'tl-bar is-tbd',
-                                key: claim.key,
-                                title: `${claim.requirement.code} · ${claim.name} · 工期待定`,
-                                style: { left: '0%', width: '100%' },
-                              })
-                            }
+                          placed.map(({ claim, lane }) => {
                             const left = schedulePct(scheduleWin, claim.start, false)
                             const right = schedulePct(scheduleWin, claim.end, true)
                             const width = Math.max(1.2, (right ?? 0) - (left ?? 0))
@@ -578,7 +596,7 @@
                               className: `tl-bar is-${claim.tone}`,
                               key: claim.key,
                               title,
-                              style: { left: `${left ?? 0}%`, width: `${width}%` },
+                              style: { left: `${left ?? 0}%`, width: `${width}%`, top: `${4 + lane * 24}px`, height: '20px' },
                             }, width >= 12 ? `${claim.requirement.code} ${claim.name}` : '')
                           }),
                         ),
@@ -677,10 +695,29 @@
     }
 
     // 需求页的小缩略图：用真实页面 iframe 按卡片宽度等比缩小，不再画线框占位。
+    function previewBaseUrl(value) {
+      return String(value ?? '').replace(/([?&])ticket=[^&]*(&|$)/, (_, p, s) => (s === '&' ? p : ''))
+    }
+
     function DesignThumbFrame({ src, title }) {
       const box = useRef(null)
       const [scale, setScale] = useState(0.075)
+      const [activeSrc, setActiveSrc] = useState(src)
       const [loaded, setLoaded] = useState(false)
+      useEffect(() => {
+        if (src === '') {
+          setActiveSrc('')
+          setLoaded(false)
+          return
+        }
+        // 基础 URL（artifact/path）变化时立即切换并重置 loaded；仅 90s 续票导致 ticket 变化且已加载时不重载。
+        if (previewBaseUrl(src) !== previewBaseUrl(activeSrc)) {
+          setActiveSrc(src)
+          setLoaded(false)
+        } else if (!loaded && src !== activeSrc) {
+          setActiveSrc(src)
+        }
+      }, [src, loaded, activeSrc])
       useEffect(() => {
         const node = box.current
         if (node === null) return undefined
@@ -697,17 +734,23 @@
         observer.observe(node)
         return () => observer.disconnect()
       }, [])
-      if (src === '') {
+      if (activeSrc === '') {
         return h('div', { className: 'wf' }, h('i'), h('i'), h('i'))
       }
       return h('div', { className: 'dsh-wb-shot-frame', ref: box },
         loaded ? null : h('div', { className: 'dsh-wb-thumb-skel', 'aria-hidden': 'true' }),
         h('iframe', {
-          src,
+          src: activeSrc,
           title,
           loading: 'lazy',
           onLoad: () => setLoaded(true),
-          sandbox: 'allow-scripts allow-forms allow-modals',
+          onError: () => {
+            if (src !== '' && src !== activeSrc) {
+              setActiveSrc(src)
+              setLoaded(false)
+            }
+          },
+          sandbox: 'allow-scripts',
           referrerPolicy: 'no-referrer',
           style: { width: '1440px', height: '1000px', transform: `scale(${scale})` },
         }),
@@ -730,7 +773,7 @@
               : h('iframe', {
                   src: shot.src,
                   title: shot.name,
-                  sandbox: 'allow-scripts allow-forms allow-modals',
+                  sandbox: 'allow-scripts',
                   referrerPolicy: 'no-referrer',
                 }),
           ),
@@ -781,9 +824,13 @@
         else plan.endDate = endDate
         onSubmit(plan)
       }
-      const canSubmit = daysValid && (days.trim() !== '' || endDate.trim() !== '' || existingDays != null)
+      const canSubmit = daysValid && (target.mode === 'claim' || days.trim() !== '' || endDate.trim() !== '' || existingDays != null)
       return h('div', { className: 'dsh-wb-overlay', ...modal.overlayProps },
-        h('div', { className: 'dsh-wb-dialog', ...modal.dialogProps },
+        h('form', {
+          className: 'dsh-wb-dialog',
+          ...modal.dialogProps,
+          onSubmit: (event) => { event.preventDefault(); submit() },
+        },
           h('h2', { id: modal.titleId }, title),
           h('p', { className: 'tiny muted', style: { marginTop: 0 } },
             target.kind === 'dev' ? `开发 · ${platformName(state.platforms, target.platformId)}` : target.kind === 'design' ? '设计' : '测试',
@@ -819,7 +866,7 @@
               : '人天优先：改结束日期会按起始日反推人天；同一人手上的需求按认领顺序串行排。'),
           h('div', { className: 'dsh-wb-dialog-actions' },
             h('button', { className: 'dsh-wb-btn', type: 'button', disabled: busy, onClick: onClose }, '取消'),
-            h('button', { className: 'dsh-wb-btn dsh-wb-btn--primary', type: 'button', disabled: busy || !canSubmit, onClick: submit },
+            h('button', { className: 'dsh-wb-btn dsh-wb-btn--primary', type: 'submit', disabled: busy || !canSubmit },
               busy ? '保存中…' : target.mode === 'claim' ? '认领' : '保存工期'),
           ),
         ),
@@ -834,9 +881,14 @@
       const [planTarget, setPlanTarget] = useState(null)
       const [planBusy, setPlanBusy] = useState(false)
       const [planError, setPlanError] = useState('')
+      // 认领卡片只有一个加号；点开列出当前身份能接的位置，选完再填工期。
+      // 不用 document 级监听收起：DSH 的 slot 沙箱里没有 addEventListener，改用透明挡板。
+      const [claimMenuOpen, setClaimMenuOpen] = useState(false)
       const [resetDesignOpen, setResetDesignOpen] = useState(false)
       const [resetDesignBusy, setResetDesignBusy] = useState(false)
       const [resetDesignError, setResetDesignError] = useState('')
+      const [showAllDesign, setShowAllDesign] = useState(false)
+      const [showAllPrototype, setShowAllPrototype] = useState(false)
       const iteration = (state.iterations ?? []).find(item => item.id === requirement.iterationId)
       const artifacts = Array.isArray(requirement.artifacts) ? requirement.artifacts : []
       const designArtifacts = artifacts.filter(artifact => artifact.kind === 'design')
@@ -1040,8 +1092,8 @@
       const selectedDesignVersion = designVersion === null
         ? null
         : designVersionList.find(item => item.version === designVersion) ?? null
-      // 选历史设计版本时只读：缩略图换成那一版的交付附件，本机 design/ 不动。
-      const displayedDesignItems = (selectedDesignVersion === null ? designItems : selectedDesignVersion.items).slice(0, 3)
+      const allDesignItems = selectedDesignVersion === null ? designItems : selectedDesignVersion.items
+      const displayedDesignItems = showAllDesign ? allDesignItems : allDesignItems.slice(0, 3)
       const selectedPrototypeVersion = prototypeVersion === null
         ? null
         : prototypeVersions.find(item => item.version === prototypeVersion) ?? null
@@ -1173,7 +1225,10 @@
         }).then(body => {
           if (typeof body?.path !== 'string' || body.path === '') return
           canvasOpener({ path: body.path, name: typeof body.name === 'string' && body.name !== '' ? body.name : item.name })
-        }).catch(reason => console.warn('[dsh-workbench] 版本快照生成失败', reason))
+        }).catch((reason) => {
+          console.warn('[dsh-workbench] 版本快照生成失败', reason)
+          publishCommandToast({ kind: 'error', text: `版本快照生成失败：${reason instanceof Error ? reason.message : String(reason)}` })
+        })
       }
       // 卡片底部的版本行：原型按提交定格、设计按交付定格，都能展开看版本号和定格时间。
       // 点一行切缩略图（历史版本只读），「打开」直接看那一版的第一屏。
@@ -1339,9 +1394,9 @@
       const myActiveRole = me.activeRole || myRoles[0] || ''
       const myPlatformIds = [...(me.platforms ?? []), ...(me.activePlatformIds ?? [])]
       const canPlan = myRoles.includes('lead') || myRoles.includes('admin')
+      // 已经认领过任意一块（设计 / 某个端 / 测试）的人，不再显示认领卡片。
       // 草稿还没发布、以及已冻结/上线/完成的，不再接受新认领（和服务端 check_claimable 同口径）。
-      const claimable = published
-        && !['creating', 'create_failed', 'draft', 'frozen', 'released', 'done', 'cancelled'].includes(requirement.status)
+      const claimable = canClaimRequirementRole(requirement, me)
         && typeof onJoinRequirement === 'function'
       const claimDesignOpen = claimable && (canPlan || (myActiveRole === 'design' && myRoles.includes('design')))
         && !requirement.designerId
@@ -1358,6 +1413,15 @@
         : []
       const claimTestOpen = claimable && (canPlan || (myActiveRole === 'qa' && myRoles.includes('qa')))
         && !requirement.testerId
+      const hasClaimOptions = claimDesignOpen || claimPlatforms.length > 0 || claimTestOpen
+      // 认领菜单只负责选「接哪个位置」，工期在选中后的弹层里填。
+      const claimOption = (key, icon, label, onClick) => h('button', {
+        className: 'ce-menu-item',
+        type: 'button',
+        role: 'menuitem',
+        key,
+        onClick,
+      }, h(DesignIcon, { name: icon, size: 13 }), h('span', null, label))
       const openPlan = target => {
         setPlanTarget(target)
         setPlanError('')
@@ -1521,19 +1585,29 @@
             body: [
               prototypeScreens === 0
                 ? h('div', { className: 'narep', style: { margin: 0 } }, h(DesignIcon, { name: 'workbench' }), prototypeVersion === null ? '原型还没开始；需求文档确认后，让 AI 出第一版。' : '这个版本没有原型文件。')
-                : h('div', { className: 'shot3' },
-                    displayedPrototypeItems.slice(0, 3).map(item => shotTile({
-                      key: item.key,
-                      name: item.name,
-                      src: item.src,
-                      kind: item.kind,
-                      note: item.note,
-                      // 原型「打开」一律进画布：本机有文件开本机的，只有附件就先落快照。
-                      onActivate: typeof onOpenPrototype === 'function'
-                        ? () => openCanvasItem(item, onOpenPrototype)
-                        : undefined,
-                    })),
-                  ),
+                : [
+                    h('div', { className: 'shot3', key: 'proto-grid' },
+                      (showAllPrototype ? displayedPrototypeItems : displayedPrototypeItems.slice(0, 3)).map(item => shotTile({
+                        key: item.key,
+                        name: item.name,
+                        src: item.src,
+                        kind: item.kind,
+                        note: item.note,
+                        // 原型「打开」一律进画布：本机有文件开本机的，只有附件就先落快照。
+                        onActivate: typeof onOpenPrototype === 'function'
+                          ? () => openCanvasItem(item, onOpenPrototype)
+                          : undefined,
+                      })),
+                    ),
+                    displayedPrototypeItems.length > 3
+                      ? h('button', {
+                          key: 'proto-more',
+                          type: 'button',
+                          className: 'btn btn-sm btn-text',
+                          onClick: () => setShowAllPrototype(v => !v),
+                        }, showAllPrototype ? '收起' : `共 ${displayedPrototypeItems.length} 屏 · 查看全部`)
+                      : null,
+                  ],
             ],
             corner: cornerAction('打开原型画布', () => {
               const first = prototypeItems[0] ?? null
@@ -1564,19 +1638,29 @@
             body: [
               displayedDesignItems.length === 0
                 ? h('div', { className: 'narep', style: { margin: 0 } }, h(DesignIcon, { name: 'package' }), designDelivered ? '已交付，但还没有可预览文件。' : '设计还没开始，在会话里梳理页面后开始做。')
-                : h('div', { className: 'shot3' },
-                    displayedDesignItems.map(item => shotTile({
-                      key: item.key,
-                      name: item.name,
-                      src: item.src,
-                      kind: item.kind,
-                      note: item.note,
-                      // 设计稿「打开」也进设计画布：别人的稿子本机没有，先落快照。
-                      onActivate: typeof onOpenDesignCanvas === 'function'
-                        ? () => openCanvasItem(item, onOpenDesignCanvas)
-                        : undefined,
-                    })),
-                  ),
+                : [
+                    h('div', { className: 'shot3', key: 'design-grid' },
+                      displayedDesignItems.map(item => shotTile({
+                        key: item.key,
+                        name: item.name,
+                        src: item.src,
+                        kind: item.kind,
+                        note: item.note,
+                        // 设计稿「打开」也进设计画布：别人的稿子本机没有，先落快照。
+                        onActivate: typeof onOpenDesignCanvas === 'function'
+                          ? () => openCanvasItem(item, onOpenDesignCanvas)
+                          : undefined,
+                      })),
+                    ),
+                    allDesignItems.length > 3
+                      ? h('button', {
+                          key: 'design-more',
+                          type: 'button',
+                          className: 'btn btn-sm btn-text',
+                          onClick: () => setShowAllDesign(v => !v),
+                        }, showAllDesign ? '收起' : `共 ${allDesignItems.length} 屏 · 查看全部`)
+                      : null,
+                  ],
               h('div', { className: 'tiny muted' }, `工期 ${planText(requirement.designEstimateDays, requirement.designPlannedStartDate, requirement.designPlannedEndDate)}`),
               requirement.designUpdatedAt ? h('div', { className: 'tiny', style: { color: 'var(--amber)' } }, '设计晚于开发更新，需评估返工。') : null,
             ],
@@ -1607,7 +1691,10 @@
                     typeof body?.path === 'string' && body.path !== ''
                       ? { path: body.path, name: '_canvas.html' }
                       : null,
-                  )).catch(() => onOpenDesignCanvas(null))
+                  )).catch((reason) => {
+                    publishCommandToast({ kind: 'error', text: `空白画布创建失败：${reason instanceof Error ? reason.message : String(reason)}` })
+                    onOpenDesignCanvas(null)
+                  })
                 }, designSession === null && designItems.length === 0 && !designDelivered)
               : null,
             versions: designVersionList.length === 0 ? null : versionRow({
@@ -1652,44 +1739,66 @@
             ],
             actions: [planButton('test', undefined, requirement.testerId, 'plan-test')].filter(Boolean),
           }) : null,
-        ),
-        // 认领面板：发布后，各端在这里自己接活；填不填工期都行，之后能改。
-        published && claimable
-          ? h('div', { className: 'claim-entry' },
-              h('div', { className: 'ce-head' },
-                h(DesignIcon, { name: 'user' }),
-                h('b', null, '还没人认领的部分'),
-                h('span', { className: 'tiny muted' }, '各端自己认领，产品不预先分配'),
-              ),
-              h('div', { className: 'ce-body' },
-                claimDesignOpen
-                  ? h('button', {
-                      className: 'ce-item',
-                      type: 'button',
-                      key: 'claim-design',
-                      onClick: () => openPlan({ mode: 'claim', kind: 'design' }),
-                    }, h(DesignIcon, { name: 'package', size: 13 }), h('b', null, '认领设计'), h('span', { className: 'tiny muted' }, '填写预计工期，可留空'))
+          // 认领卡片：跟其他卡片同一张网格，永远排在最后；已经认领过的人不再显示。
+          // 只有一张加号卡：点开选可接的位置，没有可接的位置就只是虚线占位。
+          published && claimable && hasClaimOptions
+            ? h('div', { className: 'ce-wrap', key: 'claim-card' },
+                claimMenuOpen
+                  ? h('div', { className: 'ce-backdrop', onClick: () => setClaimMenuOpen(false) })
                   : null,
-                ...claimPlatforms.map(platform => h('button', {
-                  className: 'ce-item',
+                h('button', {
+                  className: `ce-blank${claimMenuOpen ? ' is-open' : ''}`,
                   type: 'button',
-                  key: `claim-dev-${platform.id}`,
-                  onClick: () => openPlan({ mode: 'claim', kind: 'dev', platformId: platform.id }),
-                }, h(DesignIcon, { name: 'branch', size: 13 }), h('b', null, `认领 ${platform.shortName ?? platform.name} 开发`), h('span', { className: 'tiny muted' }, '填写预计工期，可留空'))),
-                claimTestOpen
-                  ? h('button', {
-                      className: 'ce-item',
-                      type: 'button',
-                      key: 'claim-test',
-                      onClick: () => openPlan({ mode: 'claim', kind: 'test' }),
-                    }, h(DesignIcon, { name: 'shield', size: 13 }), h('b', null, '认领测试'), h('span', { className: 'tiny muted' }, '不用等开发完成'))
+                  title: '认领还没人接的部分',
+                  'aria-haspopup': 'menu',
+                  'aria-expanded': claimMenuOpen,
+                  onClick: () => setClaimMenuOpen(value => !value),
+                  onKeyDown: (event) => {
+                    if (event.key === 'Escape' && claimMenuOpen) {
+                      event.preventDefault()
+                      setClaimMenuOpen(false)
+                    }
+                  },
+                }, h(DesignIcon, { name: 'plus', size: 18 }), h('span', null, '认领任务')),
+                claimMenuOpen
+                  ? h('div', {
+                      className: 'ce-menu',
+                      role: 'menu',
+                      'aria-label': '认领还没人接的部分',
+                      onKeyDown: (event) => {
+                        if (event.key === 'Escape') {
+                          event.preventDefault()
+                          setClaimMenuOpen(false)
+                          event.currentTarget.parentElement?.querySelector('.ce-blank')?.focus()
+                        } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                          event.preventDefault()
+                          const items = Array.from(event.currentTarget.querySelectorAll('[role="menuitem"]'))
+                          if (items.length === 0) return
+                          const idx = items.indexOf(document.activeElement)
+                          const next = event.key === 'ArrowDown'
+                            ? items[(idx + 1) % items.length]
+                            : items[(idx - 1 + items.length) % items.length]
+                          next?.focus()
+                        }
+                      },
+                    },
+                      claimDesignOpen ? claimOption('claim-design', 'package', '认领设计', () => {
+                        setClaimMenuOpen(false)
+                        openPlan({ mode: 'claim', kind: 'design' })
+                      }) : null,
+                      ...claimPlatforms.map(platform => claimOption(`claim-dev-${platform.id}`, 'branch', `认领 ${platform.shortName ?? platform.name} 开发`, () => {
+                        setClaimMenuOpen(false)
+                        openPlan({ mode: 'claim', kind: 'dev', platformId: platform.id })
+                      })),
+                      claimTestOpen ? claimOption('claim-test', 'shield', '认领测试', () => {
+                        setClaimMenuOpen(false)
+                        openPlan({ mode: 'claim', kind: 'test' })
+                      }) : null,
+                    )
                   : null,
-              ),
-              claimDesignOpen || claimPlatforms.length > 0 || claimTestOpen
-                ? null
-                : h('div', { className: 'tiny muted', style: { padding: '0 14px 12px' } }, '剩余位置不在你的身份/端范围内。'),
-            )
-          : null,
+              )
+            : null,
+        ),
         !published
           ? h('div', { className: 'narep', style: { marginTop: '12px' } },
               h(DesignIcon, { name: 'file' }), '需求还没有发布；提交出第一版后，设计、开发、测试各自认领，卡片才会出现。')
@@ -1733,10 +1842,11 @@
       // 过滤全部需求是最贵的一步，用 useMemo 隔离，避免无关重渲染反复算。
       const mine = useMemo(() => {
         const projectIterations = new Set((state.iterations ?? [])
-          .filter(iteration => projectId === null || iteration.projectId === projectId)
+          .filter(iteration => iteration.archived !== true && (projectId === null || iteration.projectId === projectId))
           .map(iteration => iteration.id))
         return (state.requirements ?? []).filter(requirement =>
           projectIterations.has(requirement.iterationId)
+          && !['cancelled', 'create_failed'].includes(requirement.status)
         ).filter(requirement =>
           requirement.ownerId === uid ||
           requirement.designerId === uid ||
@@ -1748,8 +1858,8 @@
         if (requirement.designerId === uid && requirement.designStatus === 'changes_requested') return { tone: 'block', glyph: '!', label: '设计被退回' }
         if (requirement.designerId === uid && !['delivered', 'not_needed'].includes(requirement.designStatus)) return { tone: 'warn', glyph: '◷', label: '设计待交付' }
         if ((requirement.devTasks ?? []).some(task => task.assigneeId === uid && task.status !== 'done')) return { tone: 'warn', glyph: '◷', label: '开发待完成' }
-        if (requirement.testerId === uid && !['test_passed', 'frozen', 'released', 'done'].includes(requirement.status)) return { tone: 'warn', glyph: '◷', label: '测试待完成' }
         if (requirement.testerId === uid && requirement.status === 'test_failed') return { tone: 'block', glyph: '!', label: '测试未通过' }
+        if (requirement.testerId === uid && !['test_passed', 'frozen', 'released', 'done'].includes(requirement.status)) return { tone: 'warn', glyph: '◷', label: '测试待完成' }
         if (requirement.ownerId === uid && requirement.status === 'draft') return { tone: 'idle', glyph: '○', label: '需求待提交' }
         if (requirement.ownerId === uid && requirement.status === 'published') return { tone: 'idle', glyph: '○', label: '等各端认领' }
         return null
@@ -1855,6 +1965,7 @@
     function NotificationsView({ state, onOpenRequirement, onReload, onToast }) {
       const [busy, setBusy] = useState(false)
       const [filter, setFilter] = useState('all')
+      const [limit, setLimit] = useState(30)
       const items = Array.isArray(state.notifications) ? state.notifications : []
       const unread = state.unreadNotificationCount ?? items.filter(item => item.read !== true).length
       // 服务端的通知类型是 requirement.* / design.* / iteration.* 这样的点分命名，
@@ -1882,14 +1993,13 @@
           setBusy(false)
         }
       }
-      const open = async (item) => {
-        if (item.read !== true) {
-          try {
-            await api('notifications/read', { method: 'POST', body: JSON.stringify({ ids: [item.id] }) })
-            await onReload()
-          } catch (_) { /* 读取失败不阻塞跳转 */ }
-        }
+      const open = (item) => {
         if (item.requirementId) onOpenRequirement(item.requirementId)
+        if (item.read !== true) {
+          void api('notifications/read', { method: 'POST', body: JSON.stringify({ ids: [item.id] }) })
+            .then(() => onReload())
+            .catch(() => { /* 读取失败不阻塞跳转 */ })
+        }
       }
       const iconFor = (item) => {
         const kind = kindOf(item)
@@ -1918,7 +2028,7 @@
             )
           : h('div', { className: 'card' },
               h('div', { className: 'card-bd', style: { padding: 0 } },
-                filtered.map(item => {
+                filtered.slice(0, limit).map(item => {
                   const icon = iconFor(item)
                   return h('div', {
                     className: `notif${item.read === true ? '' : ' unread'}`,
@@ -1940,6 +2050,14 @@
                     ),
                   )
                 }),
+                filtered.length > limit
+                  ? h('div', { style: { padding: '12px', textAlign: 'center', borderTop: '1px solid var(--line)' } },
+                      h('button', {
+                        className: 'btn btn-sm btn-ghost',
+                        type: 'button',
+                        onClick: () => setLimit(n => n + 30),
+                      }, `加载更多（已显示 ${limit}/${filtered.length}）`))
+                  : null,
               ),
             ),
       )
