@@ -3,9 +3,24 @@
 # 只用于测试环境；会退出桌面端并删除 ~/DSH-Workbench 下的数据。
 #
 # 用法：
-#   bash tools/reset-workbench-test-data.sh
-#   WORKBENCH_BASE="$HOME/DSH-Workbench" PORT=3210 bash tools/reset-workbench-test-data.sh
+#   bash tools/reset-workbench-test-data.sh [--yes|-y]
+#   WORKBENCH_BASE="$HOME/DSH-Workbench" PORT=3210 bash tools/reset-workbench-test-data.sh --yes
 set -euo pipefail
+
+YES=0
+for arg in "$@"; do
+  case "$arg" in
+    --yes|-y) YES=1 ;;
+    -h|--help)
+      sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      printf '\n[reset] 未知参数：%s（支持 --yes / -y / --help）\n' "$arg" >&2
+      exit 1
+      ;;
+  esac
+done
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HOME_DIR="${HOME}"
@@ -24,6 +39,10 @@ LOCAL_MAP="$HOME_DIR/.dsh/cache/dsh-workbench-poc/local.json"
 
 say() { printf '\n[reset] %s\n' "$*"; }
 die() { printf '\n[reset] 失败：%s\n' "$*" >&2; exit 1; }
+
+if [ "$(uname -s)" != "Darwin" ]; then
+  die "此脚本仅支持 macOS（依赖 osascript 与 open -a）；Windows 请使用 tools/dsh-session-manager.ps1。"
+fi
 
 # 边界保护：脚本会直接删除，路径必须在动手之前就确认不能是根目录 / HOME / ~/.dsh。
 # 任何一项不合规都直接退出，绝不带着半截路径去 rm / find -delete。
@@ -58,6 +77,23 @@ case "$BASE" in
 esac
 [ -n "${BASE#/}" ] || die "WORKBENCH_BASE 不能是根目录"
 
+if [ "$YES" -ne 1 ]; then
+  if [ ! -t 0 ]; then
+    die "非交互终端下执行危险重置必须传入 --yes"
+  fi
+  printf '\n[reset] 即将停止 DSH 与服务端，并清空以下数据（执行前会自动备份 DB 与 workspace.json）：\n'
+  printf '  - 数据库：%s\n' "$DB"
+  printf '  - 工作台目录：%s\n' "$BASE"
+  printf '  - 运行时目录：%s/workbench\n' "$RUNTIME"
+  printf '  - 插件缓存：%s\n' "$CACHE_DIR"
+  printf '  - 工作区注册表关联项：%s\n' "$WORKSPACE_JSON"
+  read -r -p "确认继续？[y/N] " answer
+  case "$answer" in
+    [yY]*) ;;
+    *) say "已取消"; exit 1 ;;
+  esac
+fi
+
 say "退出 DSH 桌面端"
 osascript -e 'quit app "DeepSeek Harness"' >/dev/null 2>&1 || true
 sleep 2
@@ -73,6 +109,19 @@ if [ -n "$PIDS" ]; then
   done
 fi
 lsof -ti tcp:"$PORT" -sTCP:LISTEN >/dev/null 2>&1 && die "端口 $PORT 仍被占用"
+
+TS="$(date +%Y%m%d-%H%M%S)"
+if [ -f "$DB" ]; then
+  mkdir -p "$RUNTIME/backups"
+  DB_BAK="$RUNTIME/backups/workbench.$TS.db.bak"
+  cp -p "$DB" "$DB_BAK"
+  say "已备份数据库：$DB_BAK"
+fi
+if [ -f "$WORKSPACE_JSON" ]; then
+  WS_BAK="$WORKSPACE_JSON.bak.$TS"
+  cp -p "$WORKSPACE_JSON" "$WS_BAK"
+  say "已备份工作区注册表：$WS_BAK"
+fi
 
 say "清空服务端数据库与本地目录"
 rm -f "$DB" "$DB-wal" "$DB-shm"
@@ -107,9 +156,16 @@ for (const [key, ws] of entries) {
 if (Array.isArray(table)) j.tables.workspaces = table.filter(Boolean)
 if (j.global && Array.isArray(j.global.workspaceIds) && !Array.isArray(table)) {
   j.global.workspaceIds = j.global.workspaceIds.filter(id => Object.hasOwn(j.tables.workspaces, id))
-  if (!j.global.workspaceIds.includes(j.global.defaultWorkspaceId)) {
-    j.global.defaultWorkspaceId = j.global.workspaceIds[0] || null
+  if (j.global.defaultWorkspaceId === null || !j.global.workspaceIds.includes(j.global.defaultWorkspaceId)) {
+    if (j.global.workspaceIds.length > 0) {
+      j.global.defaultWorkspaceId = j.global.workspaceIds[0]
+    } else {
+      delete j.global.defaultWorkspaceId
+    }
   }
+}
+if (j.global && j.global.defaultWorkspaceId === null) {
+  delete j.global.defaultWorkspaceId
 }
 const tmp = file + '.tmp'
 fs.writeFileSync(tmp, JSON.stringify(j, null, 2) + '\n')

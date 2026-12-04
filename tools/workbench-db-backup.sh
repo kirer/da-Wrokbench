@@ -27,21 +27,28 @@ case "$DB$OUT" in
 esac
 
 umask 077
-sqlite3 "$DB" ".backup '$OUT'"
-chmod 600 "$OUT"
+PARTIAL="$OUT.partial"
+rm -f "$PARTIAL"
+trap 'rm -f "$PARTIAL"' EXIT
+
+sqlite3 "$DB" ".backup '$PARTIAL'"
 
 # 备份文件必须能打开且完整，否则宁可失败也不要留下一份坏备份。
-CHECK="$(sqlite3 "$OUT" 'pragma integrity_check;' 2>&1 || true)"
+CHECK="$(sqlite3 "$PARTIAL" 'pragma integrity_check;' 2>&1 || true)"
 if [ "$CHECK" != "ok" ]; then
-  rm -f "$OUT"
+  rm -f "$PARTIAL"
   echo_die "备份完整性检查失败：$CHECK"
 fi
+chmod 600 "$PARTIAL"
+mv -f "$PARTIAL" "$OUT"
 
-# 只保留最近 KEEP 份（按修改时间倒序）。
-COUNT="$(ls -1t "$DEST_DIR"/workbench-*.db 2>/dev/null | wc -l | tr -d ' ')"
+# 只保留最近 KEEP 份（按文件名时间戳排序，兼容 pipefail 与空目录）。
+BACKUP_LIST="$(find "$DEST_DIR" -maxdepth 1 -type f -name 'workbench-*.db' | sort)"
+COUNT="$(printf '%s\n' "$BACKUP_LIST" | grep -c . || true)"
 if [ "$COUNT" -gt "$KEEP" ]; then
-  ls -1t "$DEST_DIR"/workbench-*.db | tail -n "+$((KEEP + 1))" | while IFS= read -r old; do
-    rm -f "$old"
+  REMOVE_COUNT=$((COUNT - KEEP))
+  printf '%s\n' "$BACKUP_LIST" | head -n "$REMOVE_COUNT" | while IFS= read -r old; do
+    [ -n "$old" ] && rm -f "$old"
   done
 fi
 

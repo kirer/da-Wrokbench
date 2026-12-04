@@ -401,7 +401,7 @@ function Invoke-RestoreWorkflow([string]$ArchivePath) {
   }
   $resolved = (Resolve-Path -LiteralPath $ArchivePath).Path
   if (-not $Yes -and -not $DryRun) {
-    $answer = Read-Host "将退出 DSH、用 $resolved 覆盖当前会话，再重新打开 DSH（不再额外备份）。继续？[y/N]"
+    $answer = Read-Host "将退出 DSH、用 $resolved 覆盖当前会话，再重新打开 DSH（恢复前会自动备份当前状态）。继续？[y/N]"
     if ($answer -notmatch '^[yY]') { Write-Output '已取消'; return }
   }
   $manageApp = ($DshHome -eq $DefaultDshHome)
@@ -421,7 +421,7 @@ function Invoke-RestoreWorkflow([string]$ArchivePath) {
       Write-Output "[dry-run] 跳过恢复 $resolved"
     }
     else {
-      & $BackupScript restore $resolved -Yes -DshHome $DshHome -BackupDir $BackupDir -SkipPreBackup
+      & $BackupScript restore $resolved -Yes -DshHome $DshHome -BackupDir $BackupDir
       if (-not $?) { throw '恢复失败' }
     }
   }

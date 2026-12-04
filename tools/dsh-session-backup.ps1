@@ -140,14 +140,30 @@ function Invoke-List {
 }
 
 function Test-ArchiveSafe([string]$Path) {
-  $entries = & $TarExe @TarArgs -tzf $Path
+  $verboseEntries = & $TarExe @TarArgs -tvzf $Path
   if ($LASTEXITCODE -ne 0) { throw "不是有效的 tar.gz：$Path" }
-  foreach ($entry in $entries) {
-    if ($entry -match '^/' -or $entry -match '(^|/)\.\.(/|$)') {
-      throw "备份包含越界路径，拒绝恢复：$entry"
+  foreach ($rawLine in @($verboseEntries)) {
+    $line = [string]$rawLine
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    if ($line -notmatch '^[-d]' -or $line -match ' -> | link to ') {
+      throw "备份包含符号链接、硬链接或特殊文件，拒绝恢复：$line"
     }
   }
-  if ($entries -notcontains 'storages/workspace.json') {
+  $entries = & $TarExe @TarArgs -tzf $Path
+  if ($LASTEXITCODE -ne 0) { throw "不是有效的 tar.gz：$Path" }
+  $normalized = @()
+  foreach ($rawEntry in @($entries)) {
+    $entry = ([string]$rawEntry).TrimEnd("`r")
+    if ([string]::IsNullOrWhiteSpace($entry)) {
+      throw "备份包含空路径条目，拒绝恢复"
+    }
+    if ($entry -match '^[/\\]' -or $entry -match '^[A-Za-z]:' -or $entry -match '^(\\\\|//)' -or $entry -match '(^|[/\\])\.\.([/\\]|$)') {
+      throw "备份包含越界或绝对路径，拒绝恢复：$entry"
+    }
+    $clean = ($entry -replace '^\./+', '') -replace '\\', '/'
+    $normalized += $clean
+  }
+  if ($normalized -notcontains 'storages/workspace.json') {
     throw "不是有效的 DSH 会话备份（缺少 storages/workspace.json）：$Path"
   }
 }
@@ -213,24 +229,100 @@ function Invoke-Restore {
   }
 
   if (-not $SkipPreBackup) {
-    New-Backup 'pre-restore' | Out-Null
+    $hasState = $false
+    foreach ($item in $StateItems) {
+      if (Test-Path -LiteralPath (Join-Path $DshHome $item)) {
+        $hasState = $true
+        break
+      }
+    }
+    if ($hasState) {
+      New-Backup 'pre-restore' | Out-Null
+    } else {
+      Write-Output "跳过 pre-restore 备份：$DshHome 当前没有可备份的会话状态"
+    }
   }
-  $temp = Join-Path ([System.IO.Path]::GetTempPath()) ("dsh-restore-" + [guid]::NewGuid().ToString('N'))
-  New-Item -ItemType Directory -Path $temp | Out-Null
+  if (-not (Test-Path -LiteralPath $DshHome)) {
+    New-Item -ItemType Directory -Path $DshHome -Force | Out-Null
+  }
+  $suffix = [guid]::NewGuid().ToString('N')
+  $temp = Join-Path $DshHome (".dsh-restore-tmp-$suffix")
+  $oldBackup = Join-Path $DshHome (".dsh-restore-old-$suffix")
+  New-Item -ItemType Directory -Path $temp -Force | Out-Null
+  New-Item -ItemType Directory -Path $oldBackup -Force | Out-Null
+  $movedOld = @()
+  $movedNew = @()
   try {
     & $TarExe @TarArgs -xzf $archivePath -C $temp
     if ($LASTEXITCODE -ne 0) { throw "解包失败：$archivePath" }
+
+    # 阶段 A：同盘移走全部现网 $StateItems（不先直接删除，也不残留未覆盖的旧项）
+    foreach ($item in $StateItems) {
+      $target = Join-Path $DshHome $item
+      if (Test-Path -LiteralPath $target) {
+        $bakTarget = Join-Path $oldBackup $item
+        $bakParent = Split-Path -Parent $bakTarget
+        if (-not (Test-Path -LiteralPath $bakParent)) {
+          New-Item -ItemType Directory -Path $bakParent -Force | Out-Null
+        }
+        Move-Item -LiteralPath $target -Destination $bakTarget -Force
+        $movedOld += $item
+      }
+    }
+
+    # 阶段 B：同盘移入新恢复的状态
     foreach ($item in $StateItems) {
       $source = Join-Path $temp $item
       $target = Join-Path $DshHome $item
       if (Test-Path -LiteralPath $source) {
-        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
         $parent = Split-Path -Parent $target
-        if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+        if (-not (Test-Path -LiteralPath $parent)) {
+          New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        }
         Move-Item -LiteralPath $source -Destination $target -Force
+        $movedNew += $item
       }
     }
+
     Repair-WorkspaceJson (Join-Path $DshHome 'storages/workspace.json')
+
+    # 仅在全部切换与修复成功后才删除旧状态副本
+    if (Test-Path -LiteralPath $oldBackup) {
+      Remove-Item -LiteralPath $oldBackup -Recurse -Force
+    }
+  }
+  catch {
+    $rollbackOk = $true
+    try {
+      foreach ($item in $movedNew) {
+        $target = Join-Path $DshHome $item
+        if (Test-Path -LiteralPath $target) {
+          Remove-Item -LiteralPath $target -Recurse -Force
+        }
+      }
+      foreach ($item in $movedOld) {
+        $bakTarget = Join-Path $oldBackup $item
+        $target = Join-Path $DshHome $item
+        if (Test-Path -LiteralPath $bakTarget) {
+          $parent = Split-Path -Parent $target
+          if (-not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+          }
+          Move-Item -LiteralPath $bakTarget -Destination $target -Force
+        }
+      }
+      if (Test-Path -LiteralPath $oldBackup) {
+        Remove-Item -LiteralPath $oldBackup -Recurse -Force
+      }
+    }
+    catch {
+      $rollbackOk = $false
+      Write-Warning "恢复失败且回滚未完全完成，旧会话数据仍保留在：$oldBackup（$_）"
+    }
+    if (-not $rollbackOk) {
+      Write-Warning "请从保留目录手动恢复：$oldBackup"
+    }
+    throw
   }
   finally {
     if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force }

@@ -147,14 +147,16 @@ cmd_restore() {
   fi
   require_app_closed
   tar -tzf "$archive" >/dev/null
-  if ! tar -tzf "$archive" | grep -qx 'storages/workspace.json'; then
-    echo "不是有效的 DSH 会话备份（缺少 storages/workspace.json）：$archive" >&2
+  if ! tar -tvzf "$archive" | awk 'BEGIN { bad = 0 } /^[[:space:]]*$/ { next } !/^[-d]/ || / -> / || / link to / { bad = 1 } END { exit bad }'; then
+    echo "备份包含符号链接、硬链接或特殊文件，拒绝恢复：$archive" >&2
     exit 1
   fi
-  if tar -tzf "$archive" | awk 'BEGIN { bad = 0 } /^\// || /(^|\/)\.\.(\/|$)/ { bad = 1 } END { exit bad }'; then
-    :
-  else
-    echo "备份包含越界路径，拒绝恢复：$archive" >&2
+  if ! tar -tzf "$archive" | awk 'BEGIN { bad = 0 } /^[[:space:]]*$/ { bad = 1 } /^[/\\]/ || /^[A-Za-z]:/ || /^(\\\\|\/\/)/ || /(^|[/\\])\.\.([/\\]|$)/ { bad = 1 } END { exit bad }'; then
+    echo "备份包含越界或绝对路径，拒绝恢复：$archive" >&2
+    exit 1
+  fi
+  if ! tar -tzf "$archive" | sed 's|^\./||' | grep -qx 'storages/workspace.json'; then
+    echo "不是有效的 DSH 会话备份（缺少 storages/workspace.json）：$archive" >&2
     exit 1
   fi
   if [[ "$yes" != "--yes" ]]; then
@@ -162,23 +164,77 @@ cmd_restore() {
     read -r -p "将用 $archive 覆盖 $DSH_HOME 的会话状态（先自动备份当前状态），继续？[y/N] " answer
     [[ "$answer" == [yY]* ]] || { echo "已取消"; exit 1; }
   fi
-  if ! cmd_backup pre-restore; then
-    echo "恢复前的当前状态备份失败，已中止恢复（不会破坏现有会话）。" >&2
-    exit 1
-  fi
-  RESTORE_TMP=$(mktemp -d)
-  tar -xzf "$archive" -C "$RESTORE_TMP"
-  local item
-  for item in "${STATE_ITEMS[@]}"; do
-    if [[ -e "$RESTORE_TMP/$item" ]]; then
-      rm -rf "$DSH_HOME/$item"
-      mkdir -p "$(dirname "$DSH_HOME/$item")"
-      mv "$RESTORE_TMP/$item" "$DSH_HOME/$item"
+  local has_state=0
+  local state_item
+  for state_item in "${STATE_ITEMS[@]}"; do
+    if [[ -e "$DSH_HOME/$state_item" ]]; then
+      has_state=1
+      break
     fi
   done
+  if [[ "$has_state" -eq 1 ]]; then
+    if ! cmd_backup pre-restore; then
+      echo "恢复前的当前状态备份失败，已中止恢复（不会破坏现有会话）。" >&2
+      exit 1
+    fi
+  else
+    echo "跳过 pre-restore 备份：$DSH_HOME 当前没有可备份的会话状态"
+  fi
+  mkdir -p "$DSH_HOME"
+  RESTORE_TMP=$(mktemp -d "$DSH_HOME/.dsh-restore-tmp.XXXXXX")
+  local restore_old
+  restore_old=$(mktemp -d "$DSH_HOME/.dsh-restore-old.XXXXXX")
+  local moved_old=()
+  local moved_new=()
+
+  rollback_restore() {
+    local item rollback_failed=0
+    for item in "${moved_new[@]+"${moved_new[@]}"}"; do
+      rm -rf "${DSH_HOME:?}/$item" || rollback_failed=1
+    done
+    for item in "${moved_old[@]+"${moved_old[@]}"}"; do
+      if [[ -e "$restore_old/$item" ]]; then
+        mkdir -p "$(dirname "$DSH_HOME/$item")" || rollback_failed=1
+        mv "$restore_old/$item" "$DSH_HOME/$item" || rollback_failed=1
+      fi
+    done
+    if [[ "$rollback_failed" -eq 0 ]]; then
+      rm -rf "$restore_old"
+    else
+      echo "恢复失败且回滚未完全完成，旧会话数据仍保留在：$restore_old" >&2
+    fi
+  }
+
+  if ! tar -xzf "$archive" -C "$RESTORE_TMP"; then
+    rm -rf "$restore_old"
+    echo "解包失败：$archive" >&2
+    exit 1
+  fi
+
+  local item
+  for item in "${STATE_ITEMS[@]}"; do
+    if [[ -e "$DSH_HOME/$item" ]]; then
+      if ! mkdir -p "$(dirname "$restore_old/$item")" || ! mv "$DSH_HOME/$item" "$restore_old/$item"; then
+        rollback_restore
+        exit 1
+      fi
+      moved_old+=("$item")
+    fi
+  done
+
+  for item in "${STATE_ITEMS[@]}"; do
+    if [[ -e "$RESTORE_TMP/$item" ]]; then
+      if ! mkdir -p "$(dirname "$DSH_HOME/$item")" || ! mv "$RESTORE_TMP/$item" "$DSH_HOME/$item"; then
+        rollback_restore
+        exit 1
+      fi
+      moved_new+=("$item")
+    fi
+  done
+
   # 旧版清理脚本会写出 defaultWorkspaceId: null，DSH 的 workspace 域不接受
   # （optional string），会让 workspaceController 无法激活。恢复时顺手修正。
-  python3 -I - "$DSH_HOME/storages/workspace.json" <<'PYEOF'
+  if ! python3 -I - "$DSH_HOME/storages/workspace.json" <<'PYEOF'
 import json
 import os
 import sys
@@ -208,6 +264,11 @@ if os.path.exists(path):
         os.replace(tmp, path)
         print('已修正 workspace.json 的 defaultWorkspaceId 字段')
 PYEOF
+  then
+    rollback_restore
+    exit 1
+  fi
+  rm -rf "$restore_old"
   echo "已从 $archive 恢复 $DSH_HOME"
 }
 
