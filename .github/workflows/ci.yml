@@ -7,8 +7,11 @@ on:
       - 'plugin/**'
       - 'tests/**'
       - 'tools/**'
+      - 'docker/**'
       - 'docker-compose.yml'
+      - 'README.md'
       - 'TESTING.md'
+      - 'docs/**'
       - '.github/workflows/ci.yml'
   pull_request:
   workflow_dispatch:
@@ -150,9 +153,24 @@ jobs:
       - name: 插件契约与语法检查
         working-directory: plugin
         run: npm run check
+      - name: 会话备份脚本语法检查
+        shell: bash
+        run: bash -n tools/dsh-session-backup.sh
       - name: BFF 单元测试
         working-directory: plugin
         run: npm run test:unit
+      - name: PowerShell 会话脚本语法检查
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $files = @('tools/dsh-session-backup.ps1', 'tools/dsh-session-manager.ps1')
+          foreach ($file in $files) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $file), [ref]$tokens, [ref]$errors)
+            if ($errors.Count) { throw ($errors | Out-String) }
+          }
       - name: 构建服务端并运行 Host BFF 回归
         run: |
           cargo build --manifest-path server/Cargo.toml --locked

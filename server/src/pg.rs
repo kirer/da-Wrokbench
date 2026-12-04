@@ -1,4 +1,4 @@
-//! Postgres persistence（规范化表版；NoTls 属离线无法安装 tokio-postgres-rustls 的外部受限项，见 reviews/剩余限制说明.md 第 1 项）。
+//! Postgres persistence（规范化表版；离线构建暂不支持 tokio-postgres-rustls 所需的 TLS 依赖）。
 //!
 //! 从「整份状态塞一行 JSONB + FOR UPDATE 锁全库」改为按实体拆表：users / platforms /
 //! projects / iterations / requirements / skills / events / notifications / artifact_contents…

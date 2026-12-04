@@ -44,7 +44,8 @@ docker compose up -d --build
 Kiri 支持 `docker compose`，可直接在本仓库启动完整测试环境：
 
 ```bash
-cp .env.example .env
+# 已有 .env 时不要覆盖，只补缺少的配置项
+cp -n .env.example .env
 # 在 .env 填入 POSTGRES_PASSWORD、WORKBENCH_AUTH_SECRET、WORKBENCH_INTERNAL_TOKEN
 docker compose up -d --build
 ```
@@ -62,8 +63,8 @@ docker compose up -d --build
   出现 `dsh web authentication required` 表示尚未认证，并非服务故障。两个回环地址均在信任列表中。
 - `/tmp` 使用 `exec` 临时挂载：DSH 会把原生插件复制到临时目录后加载，Kiri 默认的
   `noexec` 会导致网页端启动失败。
-- 冒烟测试（启动、后端健康、网页端认证、插件健康、8 用户目录与卷边界）：
-  `bash tools/test-containers.sh`。
+- 冒烟验证：先启动容器，再按健康检查、token URL、插件健康、8 用户目录与卷边界逐项检查；
+  操作命令见 [Kiri 容器测试指南](docs/Kiri容器测试指南.md#42-冒烟验证)。
 - Rust 单元测试也在容器内运行：
   `docker build --target test --build-arg DOCKER_REGISTRY_PREFIX=docker.m.daocloud.io/library/ -t dsh-workbench-server:test server`，
   然后 `docker run --rm dsh-workbench-server:test`。
@@ -74,7 +75,7 @@ docker compose up -d --build
 
 ### 开发阶段工作台
 
-开发认领后可在需求卡片中绑定本地 Git 仓库、查看未提交变更、记录实现说明、自测结果和阻塞，并在完成后提测给测试角色。代码仍由 DSH 会话修改，分支、MR 和流水线由 GitLab 管理，工作台不做在线 IDE。完整流程见 [开发交付工作台](docs/开发交付工作台.md)。
+开发认领后可在需求卡片中绑定本地 Git 仓库、查看未提交变更、记录实现说明、自测结果和阻塞，并在完成后提测给测试角色。代码仍由 DSH 会话修改，分支、MR 和流水线由 GitLab 管理，工作台不做在线 IDE。
 
 ### 2. 安装并启动插件（桌面 / 非容器）
 
@@ -114,16 +115,19 @@ Mock 模式在登录页直接点员工进入，然后完成首次引导（默认
 
 - **改员工**（姓名 / 角色 / 平台 / 启用停用）：管理员 → 设置 → 用户与角色。
 - **加员工**：接钉钉后由「设置 → 钉钉同步」按通讯录创建和停用；本机 mock 模式没有新增入口，
-  需要新的测试账号就在 `server/src/seed.rs` 里加，再用下面的重置脚本重建数据库。
+  需要新的测试账号就在 `server/src/seed.rs` 里加，再用新的临时数据库启动验证。
 
 ## 测试数据
 
 - **云栖民宿手工验收**（1 项目 · 3 迭代 · 7 需求，含启动 / 打包 / 安装插件和每个角色可直接发的提示词）：
   [`TESTING.md`](TESTING.md)
-- **一键重置**：`bash tools/reset-workbench-test-data.sh`。只用于测试环境：会退出桌面端，
-  清空数据库、本机需求目录和会话缓存（不备份），以种子基线重启服务端，并以 9222 调试端口重开桌面端。
-- **数据库备份**：`bash tools/workbench-db-backup.sh`（SQLite 在线备份，默认保留最近 14 份）。
-- **DSH 会话一键备份 / 重置 / 恢复（Windows）**：双击 `tools\dsh-session-manager.cmd`，或直接用 `tools\dsh-session-reset.cmd` / `tools\dsh-session-restore.cmd`；说明见 [docs/本地运行与备份.md](docs/本地运行与备份.md#43-一键重置--一键恢复windows)。
+- **DSH 会话备份 / 恢复（Windows）**：双击 `tools\dsh-session-manager.cmd` 打开菜单，
+  或直接运行 `tools\dsh-session-backup.ps1 backup|list|restore`。`tools\dsh-session-restore.cmd`
+  是恢复快捷入口。恢复前会自动备份当前状态，失败时回滚；只操作 DSH 会话状态，不删除项目目录。
+- **DSH 会话备份 / 恢复（macOS / Linux）**：运行 `bash tools/dsh-session-backup.sh backup|list|restore`；
+  备份默认放在 `~/.dsh-session-backups`，可用 `DSH_HOME`、`BACKUP_DIR`、`KEEP` 覆盖。
+- **测试数据**：本仓库不再提供一键清空脚本。需要干净基线时，为服务端指定新的临时
+  `DATABASE_PATH`，使用独立的 DSH profile 和顶级目录，避免影响现有会话。
 
 ## 目录
 
@@ -182,14 +186,20 @@ Mock 模式在登录页直接点员工进入，然后完成首次引导（默认
 │   │   ├── test-integrations.sh   集成回归（脚本自起临时服务端）
 │   │   └── test-gitlab-real.sh    真实 GitLab 回归
 │   └── Dockerfile           Debian 运行镜像（docker-compose 使用）
-├── tests/host-bff.mjs       宿主 BFF 回归（Cookie / CSRF / 会话归属 / 路径边界）
-├── tools/
-│   ├── reset-workbench-test-data.sh  重置测试数据（清空后回到种子基线）
-│   ├── workbench-db-backup.sh        SQLite 在线备份
-│   └── dsh-session-backup.sh         DSH 会话备份
+├── tests/
+│   ├── bff-unit.mjs         BFF / 工具 / 静态约束单元回归
+│   └── host-bff.mjs         宿主 BFF 回归（Cookie / CSRF / 会话归属 / 路径边界）
+├── tools/                   DSH 会话备份 / 恢复
+│   ├── dsh-session-manager.cmd       Windows 备份 / 恢复菜单
+│   ├── dsh-session-restore.cmd       Windows 恢复快捷入口
+│   ├── dsh-session-manager.ps1       Windows 备份 / 恢复流程
+│   ├── dsh-session-backup.ps1        Windows 备份、列表与安全恢复
+│   └── dsh-session-backup.sh         macOS / Linux 备份、列表与安全恢复
+├── docs/                    容器测试与手工验收指南
 ├── TESTING.md               从装服务端到逐角色验收的完整指南
+├── docker/                  DSH 网页端容器镜像与启动脚本
+├── docker-compose.yml       Postgres + 服务端 + DSH 网页端编排
 ├── .github/workflows/ci.yml CI：格式检查、构建、单元 / API / 集成回归
-├── docker-compose.yml       Postgres + 服务端本地编排
 └── .env.example             Docker / 生产环境变量样例
 ```
 
@@ -216,7 +226,7 @@ node tests/host-bff.mjs                                       # 宿主 BFF 回�
 | `server/target/` | Rust 构建产物 | 否 |
 | `dist/` | `npm pack` 产物 | 否 |
 | `~/.dsh/cache/dsh-workbench-poc/local.json` | 本机路径与 DSH 会话映射，**不要上传** | 仓库外 |
-| `~/.dsh/backups/` | SQLite 备份（`tools/workbench-db-backup.sh`） | 仓库外 |
+| `~/.dsh-session-backups/` | DSH 会话备份，包含本机路径，**不要上传** | 仓库外 |
 
 ## 生产
 

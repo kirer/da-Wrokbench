@@ -45,7 +45,6 @@
     "check": "node check.mjs",
     "test:unit": "node --test ../tests/bff-unit.mjs",
     "test:bff": "node ../tests/host-bff.mjs",
-    "reset:test-data": "bash ../tools/reset-workbench-test-data.sh",
     "pack:dry": "npm pack --dry-run"
   }
 }

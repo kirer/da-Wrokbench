@@ -7,7 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
   actionLabel,
@@ -560,7 +560,7 @@ test('#76：已有任一认领记录后不再展示认领任务卡片', () => {
   assert.match(src, /published && claimable && hasClaimOptions/, '已认领用户必须无法进入认领卡片渲染分支')
 })
 
-test('#68：docker-compose.yml 对齐服务端环境变量、移除 COOKIE_SECURE 并挂载 /data', () => {
+test('#68：docker-compose.yml 对齐服务端环境变量、移除 COOKIE_SECURE 且服务端保持只读', () => {
   const yml = fs.readFileSync(path.join(ROOT, 'docker-compose.yml'), 'utf8')
   for (const key of [
     'GITLAB_BRANCH_TEMPLATE',
@@ -568,11 +568,12 @@ test('#68：docker-compose.yml 对齐服务端环境变量、移除 COOKIE_SECUR
     'WORKBENCH_PUBLISH_GATE',
     'WORKBENCH_SLOW_MS',
     'WORKBENCH_BLOB_DIR',
-    'workbench-data:/data',
-    'workbench-data:',
   ]) {
     assert.ok(yml.includes(key), `docker-compose.yml 缺少 ${key}`)
   }
+  const serverService = yml.slice(yml.indexOf('\n  workbench-server:'), yml.indexOf('\n  dsh-web:'))
+  assert.ok(serverService.includes('read_only: true'), 'Postgres 后端不应再挂载未使用的 /data 数据卷')
+  assert.equal(serverService.includes('workbench-data'), false, '服务端不应保留未使用的数据卷')
   assert.equal(yml.includes('WORKBENCH_COOKIE_SECURE'), false, 'Rust 服务端不应传 WORKBENCH_COOKIE_SECURE')
 })
 
@@ -596,48 +597,6 @@ test('#75：Kiri 编排包含容器化 DSH 网页端与非默认端口、数据�
   const entrypoint = fs.readFileSync(path.join(ROOT, 'docker/dsh-web/entrypoint.sh'), 'utf8')
   assert.ok(entrypoint.includes('file:/opt/dsh-workbench'), '启动时应自动安装工作台插件')
   assert.ok(entrypoint.includes('DSH_WEB_PORT'), '启动 URL 应使用实际发布的端口')
-})
-
-test('#71：reset-workbench-test-data.sh 清空工作区不写 defaultWorkspaceId: null 且具备防护门禁', () => {
-  const sh = fs.readFileSync(path.join(ROOT, 'tools', 'reset-workbench-test-data.sh'), 'utf8')
-  assert.equal(sh.includes('\r'), false, 'shell 脚本不应包含 CR (\\r)')
-  assert.ok(sh.includes('uname -s'), '缺少 macOS OS 检查')
-  assert.ok(sh.includes('--yes'), '缺少 --yes 确认门禁')
-  assert.ok(sh.includes('.bak'), '缺少删除前自动备份')
-  assert.equal(sh.includes('defaultWorkspaceId = j.global.workspaceIds[0] || null'), false)
-
-  // 验证嵌入的 Node 清理逻辑对全清空与部分保留的场景均正确
-  const match = sh.match(/node <<'NODE'\n([\s\S]*?)\nNODE/)
-  assert.ok(match, '应包含 workspace.json 清理脚本')
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-reset-'))
-  try {
-    const wsFile = path.join(tmp, 'workspace.json')
-    const base = path.join(tmp, 'DSH-Workbench')
-    const sessRoot = path.join(tmp, 'sessions')
-    fs.mkdirSync(sessRoot, { recursive: true })
-    // 场景 1：全部清空
-    fs.writeFileSync(wsFile, JSON.stringify({
-      global: { workspaceIds: ['w1'], defaultWorkspaceId: 'w1' },
-      tables: { workspaces: { w1: { path: path.join(base, 'req1') } } },
-    }))
-    execFileSync(process.execPath, ['-e', match[1]], {
-      env: { ...process.env, BASE: base, WORKSPACE_JSON: wsFile, SESSION_ROOT: sessRoot },
-    })
-    const cleared = JSON.parse(fs.readFileSync(wsFile, 'utf8'))
-    assert.equal(Object.hasOwn(cleared.global, 'defaultWorkspaceId'), false, '全清空后应删除 defaultWorkspaceId')
-    // 场景 2：仍有其他工作区时指向剩余首个有效 ID
-    fs.writeFileSync(wsFile, JSON.stringify({
-      global: { workspaceIds: ['w1', 'w2'], defaultWorkspaceId: 'w1' },
-      tables: { workspaces: { w1: { path: path.join(base, 'req1') }, w2: { path: path.join(tmp, 'other') } } },
-    }))
-    execFileSync(process.execPath, ['-e', match[1]], {
-      env: { ...process.env, BASE: base, WORKSPACE_JSON: wsFile, SESSION_ROOT: sessRoot },
-    })
-    const kept = JSON.parse(fs.readFileSync(wsFile, 'utf8'))
-    assert.equal(kept.global.defaultWorkspaceId, 'w2')
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true })
-  }
 })
 
 // 构造最小 ustar tar.gz（用于测试链接/越界路径拦截，不依赖宿主机 ln 权限）
@@ -671,10 +630,19 @@ function buildTarGz(entries) {
   return zlib.gzipSync(Buffer.concat(blocks))
 }
 
-test('#72：dsh-session-backup(.ps1/.sh) 与 manager.ps1 防链接/路径穿越且全量原子恢复', () => {
+test('#72：dsh-session-backup(.ps1/.sh) 与 manager.ps1 只做备份/恢复且防链接/路径穿越', () => {
   const managerPs1 = fs.readFileSync(path.join(ROOT, 'tools', 'dsh-session-manager.ps1'), 'utf8')
   assert.equal(managerPs1.includes('-SkipPreBackup'), false, '一键恢复不能默认跳过预备份')
+  assert.equal(/ValidateSet\([^\n]*reset|Clear-DshSessions|Invoke-ResetWorkflow/i.test(managerPs1), false, 'manager 不应保留重置功能')
+  assert.deepEqual(fs.readdirSync(path.join(ROOT, 'tools')).sort(), [
+    'dsh-session-backup.ps1',
+    'dsh-session-backup.sh',
+    'dsh-session-manager.cmd',
+    'dsh-session-manager.ps1',
+    'dsh-session-restore.cmd',
+  ], 'tools 只保留会话备份/恢复文件')
   const backupSh = fs.readFileSync(path.join(ROOT, 'tools', 'dsh-session-backup.sh'), 'utf8')
+  assert.equal(/clear-workbench-sessions|clear-all-sessions|WORKBENCH_BASE/.test(backupSh), false, '备份脚本不应保留清空会话功能')
   assert.equal(backupSh.includes('\r'), false, 'dsh-session-backup.sh 不应包含 CR (\\r)')
   assert.ok(backupSh.includes('-tvzf'), 'bash restore 必须用 -tvzf 检查链接')
   assert.equal(
@@ -1057,28 +1025,21 @@ test('#2–#24, #28：前端关键修复源码回归校验', () => {
   assert.ok(client.includes("sandbox: 'allow-scripts'"))
 })
 
-test('#74 + #70：备份脚本与集成测试脚本纯 LF 且具备原子临时文件与完整性校验', () => {
-  const dbBackup = fs.readFileSync(path.join(ROOT, 'tools', 'workbench-db-backup.sh'), 'utf8')
-  const pgBackup = fs.readFileSync(path.join(ROOT, 'tools', 'workbench-pg-backup.sh'), 'utf8')
+test('#74 + #70：会话备份与集成测试脚本纯 LF 且会话备份使用原子临时文件', () => {
+  const backupSh = fs.readFileSync(path.join(ROOT, 'tools', 'dsh-session-backup.sh'), 'utf8')
   const intSh = fs.readFileSync(path.join(ROOT, 'server', 'tests', 'test-integrations.sh'), 'utf8')
   const apiSh = fs.readFileSync(path.join(ROOT, 'server', 'tests', 'test-api.sh'), 'utf8')
 
   for (const [name, content] of [
-    ['tools/workbench-db-backup.sh', dbBackup],
-    ['tools/workbench-pg-backup.sh', pgBackup],
+    ['tools/dsh-session-backup.sh', backupSh],
     ['server/tests/test-integrations.sh', intSh],
     ['server/tests/test-api.sh', apiSh],
   ]) {
     assert.equal(content.includes('\r'), false, `${name} 不应包含 CR (\\r)`)
   }
 
-  assert.ok(dbBackup.includes('.partial'), 'SQLite 备份应先写 .partial')
-  assert.ok(dbBackup.includes('integrity_check'), 'SQLite 备份应做 integrity_check')
-  assert.ok(dbBackup.includes('mv -f'), 'SQLite 备份应原子重命名')
-
-  assert.ok(pgBackup.includes('pg_dump'), 'PG 备份应调用 pg_dump')
-  assert.ok(pgBackup.includes('pg_restore --list'), 'PG 备份应做 pg_restore --list 校验')
-  assert.ok(pgBackup.includes('.partial'), 'PG 备份应先写 .partial')
-  assert.ok(pgBackup.includes('chmod 600'), 'PG 备份应设 0600 权限')
-  assert.ok(pgBackup.includes('mv -f'), 'PG 备份应原子重命名')
+  assert.ok(backupSh.includes('.partial'), '会话备份应先写 .partial')
+  assert.ok(backupSh.includes('tar -tzf'), '会话备份应校验归档可读性')
+  assert.ok(backupSh.includes('mv -f'), '会话备份应原子重命名')
+  assert.ok(backupSh.includes('chmod 600'), '会话备份应设 0600 权限')
 })

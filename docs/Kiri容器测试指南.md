@@ -260,30 +260,41 @@ docker compose up -d workbench-server
 docker compose up -d
 ```
 
-### 4.2 自动冒烟测试
+### 4.2 冒烟验证
 
-完整验证后端、DSH 认证、插件、8 个用户目录和数据卷边界：
+仓库不附带一键冒烟脚本，按以下步骤验证后端、DSH 认证、插件、8 个用户目录和数据卷边界。
+以下命令在仓库根目录执行；PowerShell 中不需要 `MSYS_NO_PATHCONV`。
+
+1. 构建并启动所需镜像，等待后端与网页端健康：
 
 ```bash
-bash tools/test-containers.sh
+docker compose up -d --build
+curl -fsS http://127.0.0.1:3310/health
+docker compose ps
 ```
 
-脚本会自动执行：
+2. 从容器日志读取带 token 的完整地址，在浏览器中打开并完成认证：
 
-1. 构建并启动所需镜像；
-2. 等待并检查 Rust 后端 `/health`；
-3. 从容器日志读取当前 token 地址；
-4. 用 token 换取浏览器 Cookie，并检查 DSH bootstrap 页面；
-5. 检查 `/dsh-workbench/api/health`；
-6. 检查登录配置包含 8 个 Mock 用户且不暴露本机目录；
-7. 依次登录 8 个内置用户，验证各自使用 `/data/workbench/<userId>`；
-8. 检查 DSH 容器没有宿主机目录挂载。
-
-全部通过时末尾输出：
-
-```text
-容器冒烟测试通过。网页端访问地址请运行：docker compose logs dsh-web
+```bash
+docker compose logs dsh-web
 ```
+
+3. 认证后检查 DSH 与插件健康状态：
+
+```bash
+curl -fsS -b 'dsh_web_session=<浏览器 Cookie>' http://127.0.0.1:8090/dsh-workbench/api/health
+```
+
+4. 检查登录配置包含 8 个 Mock 用户，且不暴露宿主机目录；逐个登录 8 个内置用户，
+   在设置中确认默认顶级目录为 `/data/workbench/<userId>`。
+
+5. 确认 DSH 容器没有宿主机目录挂载：
+
+```bash
+MSYS_NO_PATHCONV=1 docker inspect dsh-workbench-web --format '{{json .Mounts}}'
+```
+
+只应看到容器数据卷、tmpfs 等容器内挂载，不应出现仓库、`~/.dsh` 或用户目录的 bind mount。
 
 ### 4.3 插件回归测试
 
@@ -294,7 +305,7 @@ node tests/bff-unit.mjs
 node tests/host-bff.mjs
 ```
 
-BFF 测试使用临时目录，不会读写容器中的正式测试数据。当前实测结果为单元测试 24 项、BFF 测试 68 项全部通过。
+BFF 测试使用临时目录，不会读写容器中的正式测试数据。测试数量以当前运行结果为准。
 
 ### 4.4 Rust 单元测试（容器内）
 
@@ -308,7 +319,7 @@ docker build --target test \
 docker run --rm dsh-workbench-server:test
 ```
 
-如果 `.env` 没有使用镜像前缀，可省略 `--build-arg`。测试镜像共享构建缓存；当前实测结果为 **82 个通过、1 个忽略**。
+如果 `.env` 没有使用镜像前缀，可省略 `--build-arg`。测试镜像共享构建缓存；通过数量以当前运行结果为准。
 
 ### 4.5 查看用户目录
 
@@ -447,7 +458,7 @@ CARGO_REGISTRY_MIRROR=rsproxy.cn
 - [ ] 使用最新 token 地址可以进入 `http://127.0.0.1:8090`；
 - [ ] 登录页显示 8 个 Mock 用户；
 - [ ] 选择不同用户后，顶级目录分别为 `/data/workbench/<userId>`；
-- [ ] `bash tools/test-containers.sh` 全部通过；
+- [ ] 第 4.2 节的健康检查、网页认证、插件健康、8 用户目录与卷边界检查全部通过；
 - [ ] 插件单元测试和 BFF 回归通过；
 - [ ] 修改 Rust 代码时，容器内单元测试通过；
 - [ ] DSH 数据仅保存在命名卷，没有映射宿主机目录；

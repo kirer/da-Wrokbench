@@ -1,6 +1,6 @@
 # 云栖民宿手工验收：从零到跑完整个生命周期
 
-> 这份文档自成一体：装服务端、打包、安装插件、重置数据、按角色验收都在这里。
+> 这份文档自成一体：装服务端、打包、安装插件、准备独立测试数据、按角色验收都在这里。
 > 第一次做请从第 0 节开始；已经装好环境的人可以直接跳到第 1 节。
 
 ## 0. 从零跑起来
@@ -20,9 +20,9 @@
 ```
 
 服务端默认监听 `127.0.0.1:3210`，插件也默认连这个地址（端口不同时用
-`WORKBENCH_SERVER_URL` 覆盖）。测试推荐用 0.4 的重置脚本，它会用上面的构建产物在后台
-启动服务端；想前台手工跑也可以用 `cd server && cargo run`（数据库 `server/data/workbench.db`，
-首次启动自动写入种子数据）。
+`WORKBENCH_SERVER_URL` 覆盖）。想前台手工跑可以用 `cd server && cargo run`；默认数据库为
+`server/data/workbench.db`，首次启动自动写入种子数据。需要独立测试基线时，在第 0.4 节使用
+新的临时数据库路径和 DSH profile，不要清空已有数据。
 
 健康检查：`curl -s http://127.0.0.1:3210/health` 返回 `{"ok":true,...}` 即正常。
 
@@ -35,7 +35,7 @@ ls dist/dsh-workbench-*.tgz
 
 版本号以 `plugin/package.json` 为准。
 
-### 0.4 安装插件并重置测试数据
+### 0.4 安装插件并准备独立测试数据
 
 1. 退出 DeepSeek Harness。
 2. 在桌面端 profile 里安装刚打出的包：
@@ -48,16 +48,27 @@ VERSION="$(node -p "require('./plugin/package.json').version")"
   add "file:$REPO_ROOT/dist/dsh-workbench-$VERSION.tgz")
 ```
 
-3. 回到仓库根目录，清空旧数据并重启：
+3. 安装完成后重新打开桌面端。需要一套全新的验收数据时，为服务端指定新的数据库路径，
+   并为插件启动配置一个新的顶级目录和独立 profile，例如：
 
 ```bash
-bash tools/reset-workbench-test-data.sh
+RUNTIME_DIR="$PWD/runtime/manual-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$RUNTIME_DIR"
+DATABASE_PATH="$RUNTIME_DIR/workbench.db" \
+  server/target/debug/dsh-workbench-server
 ```
 
-脚本会退出桌面端，删除服务端数据库、本机需求目录、工作区和会话缓存，再用种子数据
-（默认项目下 2 迭代 / 9 需求）后台重启服务端，并以 9222 调试端口重开桌面端。
-**不做备份**，要留档先执行 `bash tools/workbench-db-backup.sh`。
-不想清数据时跳过第 3 步，手动重新打开桌面端即可。
+另开一个终端，把 `<RUNTIME_DIR>` 换成上一步输出的目录，再启动插件：
+
+```bash
+WORKBENCH_SERVER_URL=http://127.0.0.1:3210 \
+  DSH_WORKBENCH_BASE="<RUNTIME_DIR>/workbench" \
+  dsh --profile workbench-poc --no-open --port 3199
+```
+
+新数据库首次启动会写入种子基线（默认项目下 2 迭代 / 9 需求）。测试产生的数据都在本次
+`RUNTIME_DIR` 中；需要复用同一基线时仍用这个路径，不再提供一键清空或数据库备份脚本。
+如只想继续使用当前环境，跳过第 3 步即可。
 
 > Web 版调试可以换独立 profile：
 >
@@ -75,7 +86,7 @@ bash tools/reset-workbench-test-data.sh
 
 登录页直接点种子员工进入（名单见第 1 节），首次进入按引导选身份、负责平台和本机顶级
 文件夹。然后按第 2、3 节建「云栖民宿」项目、3 个迭代和 7 条需求——种子基线里没有云栖数据，
-想省事也可以直接拿别人跑过的数据库（`runtime/server/workbench.db`）接着用。
+想复用本地数据时，继续使用第 0.4 步记录的独立 `DATABASE_PATH`，不要复制含路径映射的会话缓存。
 
 这份数据只建项目、迭代和需求记录；每个需求给一段需求描述和对应角色的提示词。
 原型、设计稿、代码都由会话里的模型真实产出，本方案不预置任何产物。

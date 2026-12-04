@@ -65,8 +65,7 @@ services:
       WORKBENCH_SLOW_MS: ${WORKBENCH_SLOW_MS:-1000}
       WORKBENCH_BLOB_DIR: ${WORKBENCH_BLOB_DIR:-}
       RUST_LOG: ${RUST_LOG:-dsh_workbench_server=info,tower_http=info}
-    volumes:
-      - workbench-data:/data
+    # PostgreSQL 保存持久化数据；容器保持只读，不再挂载未使用的 /data 数据卷。
     read_only: true
     tmpfs:
       - /tmp
@@ -138,5 +137,4 @@ services:
 
 volumes:
   workbench-pg:
-  workbench-data:
   dsh-web-data:
