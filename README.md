@@ -77,6 +77,8 @@ docker compose up -d --build
 
 开发认领后可在需求卡片中绑定本地 Git 仓库、查看未提交变更、记录实现说明、自测结果和阻塞，并在完成后提测给测试角色。代码仍由 DSH 会话修改，分支、MR 和流水线由 GitLab 管理，工作台不做在线 IDE。
 
+完整的功能范围、角色权限、需求状态和业务规则见 [产品功能业务说明](docs/产品功能业务说明.md)。
+
 ### 2. 安装并启动插件（桌面 / 非容器）
 
 ```bash
@@ -195,7 +197,7 @@ Mock 模式在登录页直接点员工进入，然后完成首次引导（默认
 │   ├── dsh-session-manager.ps1       Windows 备份 / 恢复流程
 │   ├── dsh-session-backup.ps1        Windows 备份、列表与安全恢复
 │   └── dsh-session-backup.sh         macOS / Linux 备份、列表与安全恢复
-├── docs/                    容器测试与手工验收指南
+├── docs/                    功能业务说明、容器测试与手工验收指南
 ├── TESTING.md               从装服务端到逐角色验收的完整指南
 ├── docker/                  DSH 网页端容器镜像与启动脚本
 ├── docker-compose.yml       Postgres + 服务端 + DSH 网页端编排
