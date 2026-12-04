@@ -65,7 +65,7 @@
 .dsh-wb-login .auth-card .banner b{color:var(--text)}
 .dsh-wb-login .user-row .avatar{width:28px;height:28px;font-size:12px}
 .dsh-wb-login .auth-card .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border-radius:var(--r-sm);border:1px solid var(--line-2);background:var(--surface-2);color:var(--text);font-size:13px;font-weight:var(--fw-med);cursor:pointer}
-.dsh-wb-login .auth-card .btn-primary{background:var(--primary-strong);border-color:var(--primary-strong);color:var(--dsw-alias-bg-base,#fff)}
+.dsh-wb-login .auth-card .btn-primary{background:var(--primary-strong);border-color:var(--primary-strong);color: var(--dsw-alias-label-primary-foreground, #fff)}
 .dsh-wb-login .auth-card .btn-primary:hover{background:var(--primary-strong-h)}
 .dsh-wb-login .auth-card .btn-ghost{background:transparent;color:var(--text-2)}
 .dsh-wb-login .auth-card .btn:disabled{opacity:.6;cursor:not-allowed}

@@ -3,7 +3,7 @@ import { httpError } from './util.js'
 import { localUser, baseDirFor, listDesignFiles, listPrototypeFiles } from './local.js'
 import { serverAs } from './server.js'
 import { findMappedRecord } from './state.js'
-import { platformNames, experienceQuery, experienceHint, formatExperience, statusLabel, designStatusLabel, devTaskStatusLabel, actionLabel, userName, testRunLabel, requirementSummaryLine } from './format.js'
+import { platformNames, platformName, experienceQuery, experienceHint, formatExperience, statusLabel, designStatusLabel, devTaskStatusLabel, actionLabel, userName, testRunLabel, iterationStatusLabel, requirementSummaryLine } from './format.js'
 import { actorIdFromExec, stateFor, requirementForExec, requirementFolder, ensureRequirementFolderFor, prepareDesignDelivery, submitRequirementNow, actionOnRequirement, iterationFromState } from './ops.js'
 
 // ---------------------------------------------------------------------------
@@ -114,6 +114,9 @@ export function registerTools(ctx, local) {
         if (typeof args?.summary === 'string') payload.summary = args.summary
         if (typeof args?.body === 'string') payload.body = args.body
         if (typeof args?.acceptanceCriteria === 'string') payload.acceptanceCriteria = args.acceptanceCriteria
+        if (Object.keys(payload).length === 0) {
+          throw httpError(400, '请至少提供摘要、正文或验收标准之一')
+        }
         const result = await actionOnRequirement(local, actorId, args, exec, 'document', payload)
         return toolOutput(`已更新 ${result.requirement.code}「${result.requirement.title}」的需求文档（v${result.requirement.document.version}）。`)
       },
@@ -127,8 +130,8 @@ export function registerTools(ctx, local) {
         additionalProperties: false,
         properties: {
           requirement: { type: 'string', description: '需求编号；省略则取当前会话绑定的需求' },
-          estimateDays: { type: 'number', description: '预计工期（人天），可留空' },
-          endDate: { type: 'string', description: '预计结束日期 YYYY-MM-DD；和 estimateDays 同时给时以人天为准' },
+          estimateDays: { type: 'number', minimum: 0.1, maximum: 365, description: '预计工期（人天），可留空' },
+          endDate: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: '预计结束日期 YYYY-MM-DD；和 estimateDays 同时给时以人天为准' },
           clearEstimate: { type: 'boolean', description: '清空已填工期，改为待定' },
         },
       },
@@ -157,14 +160,15 @@ export function registerTools(ctx, local) {
           requirement: { type: 'string', description: '需求编号；省略则取当前会话绑定的需求' },
           kind: { type: 'string', enum: ['design', 'dev', 'test'], description: '改哪一类认领的工期' },
           platformId: { type: 'string', description: 'kind=dev 时必填的平台 id' },
-          estimateDays: { type: 'number', description: '预计工期（人天）' },
-          endDate: { type: 'string', description: '预计结束日期 YYYY-MM-DD；和 estimateDays 同时给时以人天为准' },
+          estimateDays: { type: 'number', minimum: 0.1, maximum: 365, description: '预计工期（人天）' },
+          endDate: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: '预计结束日期 YYYY-MM-DD；和 estimateDays 同时给时以人天为准' },
           clearEstimate: { type: 'boolean', description: '清空工期，改为待定' },
         },
         required: ['kind'],
       },
       async (args, exec) => {
         const actorId = actorIdFromExec(local, exec)
+        const state = args?.kind === 'dev' ? await stateFor(actorId) : null
         const result = await actionOnRequirement(local, actorId, args, exec, 'work-plan', {
           kind: args?.kind,
           platformId: args?.platformId,
@@ -179,7 +183,7 @@ export function registerTools(ctx, local) {
             ? saved.testEstimateDays
             : (saved.devTasks ?? []).find(task => task.platformId === args?.platformId)?.estimateDays
         return toolOutput(
-          `已更新 ${saved.code} 的${args?.kind === 'design' ? '设计' : args?.kind === 'test' ? '测试' : ` ${args?.platformId} 开发`}工期：`
+          `已更新 ${saved.code} 的${args?.kind === 'design' ? '设计' : args?.kind === 'test' ? '测试' : ` ${platformName(state, args?.platformId)} 开发`}工期：`
           + (days != null ? `${days} 人天。` : '待定。'),
         )
       },
@@ -267,8 +271,8 @@ export function registerTools(ctx, local) {
           : `「${path.basename(folder)}」`
         const isDesign = sessionRecord?.type === 'design'
         return toolOutput(
-          `${requirement.code}「${requirement.title}」：需求状态 ${statusLabel(requirement.status)}，设计状态 ${requirement.designStatus}，`
-          + `设计人员 ${requirement.designerId ?? '未认领'}，平台 ${platformNames(state, requirement.platformIds)}。\n`
+          `${requirement.code}「${requirement.title}」：需求状态 ${statusLabel(requirement.status)}，设计状态 ${designStatusLabel(requirement.designStatus)}，`
+          + `设计人员 ${userName(state, requirement.designerId) ?? '未认领'}，平台 ${platformNames(state, requirement.platformIds)}。\n`
           + `需求文件夹：${folderHint}，已在本机创建。\n`
           + `已有原型（${prototypes.length}${isDesign ? '，prototype/ 只作为需求参考，不参与设计交付' : ''}）：${prototypeText}。\n`
           + `已有设计文件（${files.length}）：${fileText}。\n`
@@ -359,8 +363,8 @@ export function registerTools(ctx, local) {
           requirement: { type: 'string', description: '需求编号；省略则取当前会话绑定的需求' },
           action: { type: 'string', enum: ['claim', 'start', 'finish', 'reopen'], description: '开发操作' },
           platformId: { type: 'string', description: '平台 id，例如 trade-server / web / ios' },
-          estimateDays: { type: 'number', description: 'claim 时的预计工期（人天），可留空' },
-          endDate: { type: 'string', description: 'claim 时的预计结束日期 YYYY-MM-DD；和人天同时给时以人天为准' },
+          estimateDays: { type: 'number', minimum: 0.1, maximum: 365, description: 'claim 时的预计工期（人天），可留空' },
+          endDate: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'claim 时的预计结束日期 YYYY-MM-DD；和人天同时给时以人天为准' },
           clearEstimate: { type: 'boolean', description: 'claim 时清空工期，改为待定' },
           note: { type: 'string', description: '完成开发备注' },
           actualDays: { type: 'number', description: 'finish 时填写实际投入人天（可选，不填按开始到完成时间推算）' },
@@ -420,8 +424,8 @@ export function registerTools(ctx, local) {
         properties: {
           requirement: { type: 'string', description: '需求编号；省略则取当前会话绑定的需求' },
           action: { type: 'string', enum: ['claim', 'start', 'pass', 'fail'], description: '测试操作' },
-          estimateDays: { type: 'number', description: 'claim 时的预计工期（人天），可留空' },
-          endDate: { type: 'string', description: 'claim 时的预计结束日期 YYYY-MM-DD' },
+          estimateDays: { type: 'number', minimum: 0.1, maximum: 365, description: 'claim 时的预计工期（人天），可留空' },
+          endDate: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'claim 时的预计结束日期 YYYY-MM-DD' },
           clearEstimate: { type: 'boolean', description: 'claim 时清空工期，改为待定' },
           note: { type: 'string', description: '测试结论说明' },
           bugUrl: { type: 'string', description: '测试不通过时的缺陷链接' },
@@ -597,9 +601,8 @@ export function registerTools(ctx, local) {
       },
       async (args, exec) => {
         const actorId = actorIdFromExec(local, exec)
-        const { requirement } = await requirementForExec(local, actorId, args, exec)
+        const { state, requirement } = await requirementForExec(local, actorId, args, exec)
         const iterationRef = String(args?.iteration ?? '').trim()
-        const state = await stateFor(actorId)
         const iteration = iterationFromState(state, iterationRef)
         if (!iteration) throw httpError(404, `找不到迭代「${iterationRef}」`)
         const result = await serverAs(actorId, `/iterations/${encodeURIComponent(iteration.id)}/move-requirement`, 'POST', {
@@ -622,8 +625,8 @@ export function registerTools(ctx, local) {
           name: { type: 'string', description: '迭代名称' },
           phase: { type: 'string', description: '迭代阶段，例如 需求 / 设计 / 开发 / 测试' },
           status: { type: 'string', enum: ['planning', 'in_progress', 'done'], description: '迭代状态' },
-          startDate: { type: 'string', description: '开始日期 YYYY-MM-DD' },
-          endDate: { type: 'string', description: '结束日期 YYYY-MM-DD' },
+          startDate: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: '开始日期 YYYY-MM-DD' },
+          endDate: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: '结束日期 YYYY-MM-DD' },
           archived: { type: 'boolean', description: 'true 归档；false 恢复' },
         },
       },
@@ -631,7 +634,19 @@ export function registerTools(ctx, local) {
         const actorId = actorIdFromExec(local, exec)
         const state = await stateFor(actorId)
         const iteration = iterationFromState(state, args?.iteration)
-        if (!iteration) throw httpError(404, `找不到迭代「${args?.iteration ?? ''}」`)
+        if (!iteration) throw httpError(404, `找不到迭代「${args?.iteration || '当前迭代'}」`)
+        const hasFieldUpdates = ['name', 'phase', 'status', 'startDate', 'endDate'].some(k => args?.[k] !== undefined)
+        let latestIteration = iteration
+        if (hasFieldUpdates) {
+          const result = await serverAs(actorId, `/iterations/${encodeURIComponent(iteration.id)}`, 'POST', {
+            name: args?.name,
+            phase: args?.phase,
+            status: args?.status,
+            startDate: args?.startDate,
+            endDate: args?.endDate,
+          })
+          latestIteration = result.iteration
+        }
         if (typeof args?.archived === 'boolean') {
           const result = await serverAs(
             actorId,
@@ -639,18 +654,18 @@ export function registerTools(ctx, local) {
             'POST',
             {},
           )
-          return toolOutput(`迭代 ${iteration.code} 已${args.archived ? '归档' : '恢复'}。`)
+          latestIteration = result.iteration ?? latestIteration
+          if (!hasFieldUpdates) {
+            return toolOutput(`迭代 ${latestIteration.code} 已${args.archived ? '归档' : '恢复'}。`)
+          }
+          return toolOutput(
+            `迭代 ${latestIteration.code}「${latestIteration.name}」已更新并${args.archived ? '归档' : '恢复'}：`
+            + `状态 ${iterationStatusLabel(latestIteration.status)}，${latestIteration.startDate || '待定'} ~ ${latestIteration.endDate || '待定'}。`,
+          )
         }
-        const result = await serverAs(actorId, `/iterations/${encodeURIComponent(iteration.id)}`, 'POST', {
-          name: args?.name,
-          phase: args?.phase,
-          status: args?.status,
-          startDate: args?.startDate,
-          endDate: args?.endDate,
-        })
         return toolOutput(
-          `迭代 ${result.iteration.code}「${result.iteration.name}」已更新：`
-          + `状态 ${result.iteration.status}，${result.iteration.startDate || '待定'} ~ ${result.iteration.endDate || '待定'}。`,
+          `迭代 ${latestIteration.code}「${latestIteration.name}」已更新：`
+          + `状态 ${iterationStatusLabel(latestIteration.status)}，${latestIteration.startDate || '待定'} ~ ${latestIteration.endDate || '待定'}。`,
         )
       },
     ))
@@ -669,7 +684,7 @@ export function registerTools(ctx, local) {
         const actorId = actorIdFromExec(local, exec)
         const state = await stateFor(actorId)
         const iteration = iterationFromState(state, args?.iteration)
-        if (!iteration) throw httpError(404, `找不到迭代「${args?.iteration}」`)
+        if (!iteration) throw httpError(404, `找不到迭代「${args?.iteration || '当前迭代'}」`)
         const requirements = state.requirements.filter(item => item.iterationId === iteration.id)
         const inScope = requirements.filter(item => item.inScope)
         const outside = requirements.filter(item => !item.inScope)

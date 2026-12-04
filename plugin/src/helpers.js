@@ -119,6 +119,12 @@
       return next
     }
 
+    function localDayIso(value = new Date()) {
+      const date = value instanceof Date ? value : parseDay(value)
+      if (date === null || Number.isNaN(date.getTime())) return ''
+      return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+    }
+
     // 日历日差：end - start（同一天为 0）。
     function daysBetween(start, end) {
       if (start === null || end === null) return 0

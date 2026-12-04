@@ -156,7 +156,19 @@ export function actionLabel(action) {
 }
 
 export function platformLabel(state, platformId) {
-  return state.platforms.find(item => item.id === platformId)?.shortName ?? platformId
+  return state?.platforms?.find(item => item.id === platformId)?.shortName ?? platformId
+}
+
+export const platformName = platformLabel
+
+export const ITERATION_STATUS_LABELS = {
+  planning: '规划中',
+  in_progress: '进行中',
+  done: '已完成',
+}
+
+export function iterationStatusLabel(status) {
+  return ITERATION_STATUS_LABELS[status] ?? status
 }
 
 // 按 id 找人名；找不到时返回 null，由调用方决定显示什么。

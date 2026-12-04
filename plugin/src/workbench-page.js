@@ -37,6 +37,8 @@
         : (state.requirements ?? []).find(item => item.id === selectedRequirementId) ?? null
       const dockRecord = state === null ? null : dockSessionOf(selectedRequirement, state.currentUser)
       const dockSessionId = dockRecord?.sessionId ?? ''
+      const dockSessionIdRef = useRef(dockSessionId)
+      dockSessionIdRef.current = dockSessionId
       // 没加入这条需求的人没有会话坞；认领 / 加入之后它才出现。
       const dockJoined = state !== null && selectedRequirement !== null
         && requirementJoined(selectedRequirement, state.currentUser)
@@ -50,10 +52,21 @@
         return () => { mountedRef.current = false }
       }, [])
 
-      // Cmd/Ctrl+K 聚焦迭代搜索：列表页最常用的「找东西」快捷键。
+      // Cmd/Ctrl+K 聚焦迭代搜索：跳过已被拦截事件、弹窗开启状态与输入框焦点。
       useEffect(() => {
         const onKey = (event) => {
+          if (event.defaultPrevented) return
           if ((event.metaKey || event.ctrlKey) && (event.key === 'k' || event.key === 'K')) {
+            if (typeof document !== 'undefined') {
+              if (document.querySelector('.dsh-wb-overlay') !== null) return
+              const active = document.activeElement
+              if (
+                active instanceof HTMLElement
+                && (['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) || active.isContentEditable)
+              ) {
+                return
+              }
+            }
             event.preventDefault()
             setView('iterations')
             requestAnimationFrame(() => iterationSearchRef.current?.focus())
@@ -72,7 +85,20 @@
           }
         }
         const onKeyDown = (event) => {
-          if (event.key === 'Escape') setProjectMenuOpen(false)
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            setProjectMenuOpen(false)
+            projectMenuRef.current?.querySelector('.plugnac-project-btn')?.focus()
+          } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            const items = Array.from(projectMenuRef.current?.querySelectorAll('[role="menuitem"]') ?? [])
+            if (items.length === 0) return
+            event.preventDefault()
+            const idx = items.indexOf(document.activeElement)
+            const next = event.key === 'ArrowDown'
+              ? items[(idx + 1) % items.length]
+              : items[(idx - 1 + items.length) % items.length]
+            next?.focus()
+          }
         }
         document.addEventListener('pointerdown', onPointerDown)
         document.addEventListener('keydown', onKeyDown)
@@ -169,13 +195,14 @@
 
       const openSession = useCallback((sessionId) => {
         if (typeof sessionId !== 'string' || sessionId === '') return
-        // 需求页的会话常驻右侧坞：只把焦点还给坞，不切到 DSH 的会话工作区。
-        const dock = document.querySelector('.dsh-wb-dock')
-        if (dock !== null) {
-          dock.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-          const input = dock.querySelector('[data-composer-input="true"]')
-          if (input instanceof HTMLElement) input.focus()
-          return
+        if (sessionId === dockSessionIdRef.current) {
+          const dock = document.querySelector('.dsh-wb-dock')
+          if (dock !== null) {
+            dock.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+            const input = dock.querySelector('[data-composer-input="true"]')
+            if (input instanceof HTMLElement) input.focus()
+            return
+          }
         }
         try { ctx.uiWorkspace.openSession(sessionId) } catch (reason) { console.warn('[dsh-workbench] open session failed', reason) }
       }, [ctx])
@@ -645,22 +672,6 @@
                 h('button', { type: 'button', className: 'dsh-wb-btn', onClick: () => { void workbench.reload() } }, '立即重连'))
             : null,
           h('header', { className: 'topbar' },
-            h('div', { className: 'dsh-wb-drawer-toggles' },
-              h('button', {
-                type: 'button',
-                className: 'dsh-wb-drawer-btn',
-                title: '迭代与需求',
-                'aria-label': '展开迭代与需求',
-                onClick: (event) => event.currentTarget.closest('.dsh-wb-design')?.classList.toggle('drawer-left-open'),
-              }, h(DesignIcon, { name: 'iter' })),
-              h('button', {
-                type: 'button',
-                className: 'dsh-wb-drawer-btn',
-                title: '详情与对话',
-                'aria-label': '展开详情与对话',
-                onClick: (event) => event.currentTarget.closest('.dsh-wb-design')?.classList.toggle('drawer-right-open'),
-              }, h(DesignIcon, { name: 'inbox' })),
-            ),
             h('div', { className: 'plugnac' },
               h('div', { className: 'plugnac-project', ref: projectMenuRef },
                 h('button', {
@@ -756,11 +767,6 @@
           ),
           h('div', { className: 'dsh-wb-shell-body' },
             h('div', { className: stageActive ? 'scroll is-stage' : 'scroll' },
-            workbench.error !== null && workbench.error !== ''
-              ? h('div', { className: 'page', style: { paddingBottom: 0 } },
-                  h('div', { className: 'banner banner--mock' }, h(DesignIcon, { name: 'alert' }), h('span', null, workbench.error)),
-                )
-              : null,
             stageActive
               ? h('div', { className: 'dsh-wb-stage' },
                   h('div', { className: 'dsh-wb-stage-body' },
@@ -770,22 +776,23 @@
                           canvasKind === 'design'
                             ? '设计先在设计会话里开始，画布会显示这一版的设计稿。'
                             : '右侧先创建你的会话，再打开原型画布。')
-                      : h(DesignStudioCanvas, {
-                          sid: canvasSid,
-                          ctx,
-                          targetPath: canvasTarget?.path ?? '',
-                          kind: canvasKind,
-                          currentWorkId: selectedRequirement.id,
-                          // 产品负责人可编辑原型；设计负责人可编辑设计画布，其他人只读。
-                          readOnly: !canvasEditable,
-                          // 画布「版本」面板里同时列出需求提交时定格的原型版本：
-                          // 本机快照是每轮对话的过程稿，提交版本才是需求卡上的 v1、v2。
-                          requirementVersions: canvasKind === 'prototype'
-                            ? (Array.isArray(selectedRequirement.prototypeVersions) ? selectedRequirement.prototypeVersions : [])
-                            : [],
-                          onOpenRequirementVersion: openRequirementVersion,
-                          onOpenWork: openWorkInside,
-                        }),
+                      : h(ErrorBoundary, { label: '设计画布' },
+                          h(DesignStudioCanvas, {
+                            sid: canvasSid,
+                            ctx,
+                            targetPath: canvasTarget?.path ?? '',
+                            kind: canvasKind,
+                            currentWorkId: selectedRequirement.id,
+                            // 产品负责人可编辑原型；设计负责人可编辑设计画布，其他人只读。
+                            readOnly: !canvasEditable,
+                            // 画布「版本」面板里同时列出需求提交时定格的原型版本：
+                            // 本机快照是每轮对话的过程稿，提交版本才是需求卡上的 v1、v2。
+                            requirementVersions: canvasKind === 'prototype'
+                              ? (Array.isArray(selectedRequirement.prototypeVersions) ? selectedRequirement.prototypeVersions : [])
+                              : [],
+                            onOpenRequirementVersion: openRequirementVersion,
+                            onOpenWork: openWorkInside,
+                          })),
                   ),
                 )
               : view === 'iterations'
@@ -860,21 +867,23 @@
             ),
             // 会话坞只属于这条需求上的参与者；认领后才会出现，没加入的人看到整页卡片墙。
             view === 'requirement' && dockJoined
-              ? h(SessionDock, {
-                  ctx,
-                  kit,
-                  state,
-                  requirement: selectedRequirement,
-                  creating: autoSession.status === 'creating',
-                  createError: autoSession.error,
-                  waitingForPublish: (selectedRequirement.versions ?? []).length === 0
-                    && sessionTypeForRole(state.currentUser) !== 'requirement',
-                  onRetry: retryAutoSession,
-                  width: dockWidth,
-                  onResizeStart: beginDockResize,
-                  onResizeReset: resetDockWidth,
-                  onResizeStep: stepDockWidth,
-                })
+              ? h(ErrorBoundary, { label: '会话坞' },
+                  h(SessionDock, {
+                    ctx,
+                    kit,
+                    state,
+                    requirement: selectedRequirement,
+                    creating: autoSession.status === 'creating',
+                    createError: autoSession.error,
+                    waitingForPublish: (selectedRequirement.versions ?? []).length === 0
+                      && sessionTypeForRole(state.currentUser) !== 'requirement',
+                    onRetry: retryAutoSession,
+                    width: dockWidth,
+                    onResizeStart: beginDockResize,
+                    onResizeReset: resetDockWidth,
+                    onResizeStep: stepDockWidth,
+                  }),
+                )
               : null,
           ),
         ),

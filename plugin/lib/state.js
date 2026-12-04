@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { slugTitle, saveLocal, localUser, baseDirFor, assertLocalFolderInside, safeSegment, PROTOTYPE_DIR, DESIGN_DIR, listDesignFiles, listPrototypeFiles } from './local.js'
+import { slugTitle, localUser, baseDirFor, assertLocalFolderInside, safeSegment, normalizePathKey, PROTOTYPE_DIR, DESIGN_DIR, listDesignFiles, listPrototypeFiles } from './local.js'
 
 // ---------------------------------------------------------------------------
 // State decoration: merge server records with local folders + DSH session IDs
@@ -128,7 +128,7 @@ export function removeRequirementFolders(local, requirement, state, actorId) {
   const claimedByOthers = new Set()
   for (const user of Object.values(local.users)) {
     for (const [id, value] of Object.entries(user?.folders ?? {})) {
-      if (id !== requirement.id && typeof value === 'string' && value !== '') claimedByOthers.add(path.resolve(value))
+      if (id !== requirement.id && typeof value === 'string' && value !== '') claimedByOthers.add(normalizePathKey(value))
     }
   }
   const removed = []
@@ -152,31 +152,30 @@ export function removeRequirementFolders(local, requirement, state, actorId) {
     && item.iterationId === requirement.iterationId
     && slugTitle(item.title ?? '') === slug
   ))
-  for (const userId of Object.keys(local.users)) {
-    const localState = localUser(local, userId)
-    const baseDir = baseDirFor(local, userId)
-    const candidates = []
-    const stored = localState.folders?.[requirement.id]
-    if (typeof stored === 'string' && stored.trim() !== '') candidates.push(stored)
-    // 老数据没有 folders 映射：按迭代目录 + 标题（或「编号-标题」）推导。
-    // 只对删除人自己的目录做推导，别人的本机目录不归这次删除管。
-    if (userId === actorId && state !== null && state !== undefined && !sameNameInIteration) {
-      try {
-        const derived = folderPathFor(localState, baseDir, state, requirement)
-        if (derived !== '') candidates.push(derived)
-      } catch { /* 推导失败就只清映射里的那个 */ }
+  if (typeof actorId !== 'string' || actorId.trim() === '') return { removed, failures }
+  const localState = localUser(local, actorId)
+  const baseDir = baseDirFor(local, actorId)
+  const candidates = []
+  const stored = localState.folders?.[requirement.id]
+  if (typeof stored === 'string' && stored.trim() !== '') candidates.push(stored)
+  // 老数据没有 folders 映射：按迭代目录 + 标题（或「编号-标题」）推导。
+  // 只对删除人自己的目录做推导，别人的本机目录不归这次删除管。
+  if (state !== null && state !== undefined && !sameNameInIteration) {
+    try {
+      const derived = folderPathFor(localState, baseDir, state, requirement)
+      if (derived !== '') candidates.push(derived)
+    } catch { /* 推导失败就只清映射里的那个 */ }
+  }
+  for (const candidate of candidates) {
+    let target
+    try {
+      target = assertLocalFolderInside(baseDir, candidate, '需求目录')
+    } catch (reason) {
+      failures.push({ path: candidate, error: reason instanceof Error ? reason.message : String(reason) })
+      continue
     }
-    for (const candidate of candidates) {
-      let target
-      try {
-        target = assertLocalFolderInside(baseDir, candidate, '需求目录')
-      } catch (reason) {
-        failures.push({ path: candidate, error: reason instanceof Error ? reason.message : String(reason) })
-        continue
-      }
-      if (!matches(path.basename(target)) || claimedByOthers.has(path.resolve(target))) continue
-      removeOne(target)
-    }
+    if (!matches(path.basename(target)) || claimedByOthers.has(normalizePathKey(target))) continue
+    removeOne(target)
   }
   return { removed, failures }
 }
@@ -205,7 +204,7 @@ export function forgetRequirementLocalState(local, requirement) {
       if (user.greetedSessions) delete user.greetedSessions[dshSessionId]
     }
   }
-  saveLocal(local)
+  // 由外层 withLocalLockAsync 统一落盘，避免在持锁期间再同步抢锁导致死锁。
   return [...dshSessionIds]
 }
 

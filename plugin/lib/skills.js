@@ -131,7 +131,7 @@ export const SKILLS = [
       '# 交付设计',
       '',
       '1. 调用 `workbench_design_context` 确认需求文件夹和设计文件。',
-      '2. 调用 `workbench_deliver_design`，`summary` 写一句本次交付摘要，`files` 传相对需求文件夹的路径（如 design/01-overview.html，别带需求目录名；省略时自动扫描）。路径写错导致文件没附上时交付会直接报错，不会产生空版本。',
+      '2. 调用 `workbench_deliver_design`，`summary` 写一句本次交付摘要，`files` 传相对需求文件夹的路径（如 design/首页概览.html，别带需求目录名；省略时自动扫描）。路径写错导致文件没附上时交付会直接报错，不会产生空版本。',
       '3. 只汇报工具返回的结果；不要自己编造设计版本或交付状态。',
       '',
       '开发开始后交付或二次交付会自动标记“设计已更新”，并通知开发负责人。',
@@ -215,7 +215,7 @@ export const SKILLS = [
       '1. 确认需求编号和目标迭代。',
       '2. 调用 `workbench_move_requirement`。',
       '3. 服务端会按目标迭代短码重新编号，并通知需求负责人。',
-      '4. 已发布需求不允许移动。',
+      '4. 草稿或未开工的已发布需求允许移动，已进入开发、测试或终态的需求不可移动。',
       '',
       '权限：负责人/管理员。',
     ].join('\n'),
@@ -255,13 +255,13 @@ export const SKILLS = [
   {
     name: 'lead-release',
     roles: ['lead'],
-    description: '测试通过后冻结、解冻和发布；调用 workbench_release_action。',
-    whenToUse: '用户要求冻结需求、发布上线、解冻需求时',
+    description: '测试通过后冻结、解冻、发布、验收完成或废弃取消；调用 workbench_release_action。',
+    whenToUse: '用户要求冻结需求、发布上线、解冻需求、完成验收或取消需求时',
     content: [
       '# 冻结与发布',
       '',
-      '1. 确认需求已测试通过。',
-      '2. `freeze` 冻结；`release` 发布并传版本号；`unfreeze` 解冻回到测试通过。',
+      '1. 确认需求状态是否满足流转条件。',
+      '2. `freeze` 冻结；`release` 发布并传版本号；`unfreeze` 解冻回到测试通过；`complete` 发布后验收完成；`cancel` 废弃取消。',
       '3. 只汇报服务端返回的状态和版本号。',
       '',
       '权限：负责人/管理员。',
@@ -286,11 +286,96 @@ function publishedSkillsForCurrent() {
   return publishedSkillsByToken.get(token) ?? emptySkillMap
 }
 
-// 当前使用这个 DSH 的工作台身份。桌面端通常一人一号；身份和当前角色由
-// makeRoute 在每个已登录请求上更新，角色一变就刷新技能目录和斜杠命令。
+// 当前使用这个 DSH 的工作台身份。桌面端通常一人一号；多用户共享同一个 BFF
+// 时按用户表隔离角色与命令权限，避免后一个请求把前一个用户的角色和命令覆盖掉。
 export let activeWorkbenchUser = { userId: null, role: '', token: null }
 
+export const workbenchUsersById = new Map()
+const MAX_WORKBENCH_USERS = 32
+const MULTI_USER_WINDOW_MS = 5 * 60 * 1000
+const SKILL_SYNC_COOLDOWN_MS = 60 * 1000
+const lastSkillSyncByToken = new Map()
+
+function pruneWorkbenchUsers(now = Date.now()) {
+  for (const [id, entry] of workbenchUsersById) {
+    if (now - entry.lastSeenAt > MULTI_USER_WINDOW_MS) {
+      workbenchUsersById.delete(id)
+    }
+  }
+}
+
+export function isMultiUserActive(now = Date.now()) {
+  pruneWorkbenchUsers(now)
+  return workbenchUsersById.size >= 2
+}
+
+export function workbenchRoleForUser(userId) {
+  if (typeof userId !== 'string' || userId === '') return ''
+  return workbenchUsersById.get(userId)?.role ?? ''
+}
+
+export function workbenchRolesForUser(userId) {
+  if (typeof userId !== 'string' || userId === '') return []
+  const entry = workbenchUsersById.get(userId)
+  if (!entry) return []
+  if (Array.isArray(entry.roles) && entry.roles.length > 0) return entry.roles
+  return entry.role !== '' ? [entry.role] : []
+}
+
+export function activeWorkbenchRoles(local = null, now = Date.now()) {
+  pruneWorkbenchUsers(now)
+  const roles = new Set()
+  if (workbenchUsersById.size >= 2) {
+    for (const entry of workbenchUsersById.values()) {
+      if (typeof entry.role === 'string' && entry.role !== '') roles.add(entry.role)
+      if (Array.isArray(entry.roles)) {
+        for (const r of entry.roles) {
+          if (typeof r === 'string' && r !== '') roles.add(r)
+        }
+      }
+    }
+  } else if (workbenchUsersById.size === 1) {
+    for (const entry of workbenchUsersById.values()) {
+      if (typeof entry.role === 'string' && entry.role !== '') roles.add(entry.role)
+    }
+  } else if (activeWorkbenchUser.role !== '') {
+    roles.add(activeWorkbenchUser.role)
+  } else if (typeof local?.lastRole === 'string' && local.lastRole !== '') {
+    roles.add(local.lastRole)
+  }
+  return [...roles]
+}
+
+export function recordWorkbenchUserRole(user, token = null, now = Date.now()) {
+  if (!user || typeof user.id !== 'string' || user.id === '') return ''
+  const role = roleFromWorkbenchUser(user)
+  const roles = Array.isArray(user.roles)
+    ? user.roles.filter(item => typeof item === 'string' && item !== '')
+    : []
+  pruneWorkbenchUsers(now)
+  const existing = workbenchUsersById.get(user.id)
+  workbenchUsersById.delete(user.id)
+  workbenchUsersById.set(user.id, {
+    userId: user.id,
+    role,
+    roles,
+    token: token ?? existing?.token ?? null,
+    lastSeenAt: now,
+  })
+  while (workbenchUsersById.size > MAX_WORKBENCH_USERS) {
+    const oldest = workbenchUsersById.keys().next()
+    if (oldest.done) break
+    workbenchUsersById.delete(oldest.value)
+  }
+  return role
+}
+
+export function invalidatePublishedSkillsCache() {
+  lastSkillSyncByToken.clear()
+}
+
 export const workbenchRoleListeners = new Set()
+export const workbenchUserSeenListeners = new Set()
 
 export let workbenchSkillsControl = null
 
@@ -313,24 +398,38 @@ export function onWorkbenchRoleChange(listener) {
   return () => workbenchRoleListeners.delete(listener)
 }
 
-export function noteActiveWorkbenchUser(local, user, token = activeWorkbenchUser.token ?? null) {
+export function onWorkbenchUserSeen(listener) {
+  workbenchUserSeenListeners.add(listener)
+  return () => workbenchUserSeenListeners.delete(listener)
+}
+
+export function noteActiveWorkbenchUser(local, user, token = activeWorkbenchUser.token ?? null, now = Date.now()) {
   if (!user || typeof user.id !== 'string' || user.id === '') return
-  const role = roleFromWorkbenchUser(user)
-  // 留住这个账号的登录令牌：团队技能同步要用真实身份去取，按可见范围过滤。
+  const prevRoleSetKey = activeWorkbenchRoles(local, now).slice().sort().join(',')
   const previous = activeWorkbenchUser
-  // 第一次拿到登录令牌也要算“变了”：启动时的同步没有身份，要等第一个登录请求补上。
-  // 必须与旧值比较后再赋值，否则先写 token 再判 null 会永远为 false，漏掉首次补令牌。
-  const changed = previous.userId !== user.id
-    || previous.role !== role
-    || (token !== null && token !== previous.token)
-    || previous.token === null
+  const role = recordWorkbenchUserRole(user, token, now)
+  const multi = isMultiUserActive(now)
   activeWorkbenchUser = { userId: user.id, role, token }
-  if (local.lastUserId !== user.id || local.lastRole !== role) {
+  // 多用户并发共享同一 BFF 时禁止每次交替写 local.json，避免磁盘抖动。
+  if (!multi && (local.lastUserId !== user.id || local.lastRole !== role)) {
     local.lastUserId = user.id
     local.lastRole = role
     try { saveLocal(local) } catch { /* 持久化失败不影响请求 */ }
   }
-  if (!changed) return
+  if (typeof token === 'string' && token !== '') {
+    for (const listener of workbenchUserSeenListeners) {
+      try { listener({ user, role, token }) } catch { /* 单个监听失败不影响其它监听 */ }
+    }
+  }
+  const nextRoleSetKey = activeWorkbenchRoles(local, now).slice().sort().join(',')
+  const roleSetChanged = prevRoleSetKey !== nextRoleSetKey
+  const singleUserChanged = !multi && (
+    previous.userId !== user.id
+    || previous.role !== role
+    || (token !== null && token !== previous.token)
+    || previous.token === null
+  )
+  if (!roleSetChanged && !singleUserChanged) return
   for (const listener of workbenchRoleListeners) {
     try { listener(role) } catch { /* 单个监听失败不影响其它监听 */ }
   }
@@ -423,20 +522,36 @@ export function registerSkills(ctx, local) {
   })
   const offRoleChange = onWorkbenchRoleChange(() => {
     invalidateWorkbenchSkills()
-    // 身份变了，可见的团队技能范围也变了（负责人能看到的和别人不同），重新拉一次。
-    void syncPublishedSkills(ctx, local)
+  })
+  const offUserSeen = onWorkbenchUserSeen(({ token }) => {
+    // 独立于角色集合变更：同角色不同用户登录时也必须按各自 token 拉取团队技能（受 60s 冷却防抖）。
+    void syncPublishedSkills(ctx, local, { token })
   })
   if (typeof ctx.effect === 'function') {
-    ctx.effect(() => offRoleChange, 'dsh-workbench: 身份变化时刷新技能目录')
+    ctx.effect(() => () => {
+      offRoleChange()
+      offUserSeen()
+      workbenchSkillsControl = null
+      publishedSkillsByToken.clear()
+      lastSkillSyncByToken.clear()
+    }, 'dsh-workbench: 身份变化时刷新技能目录')
   }
 }
 
-export async function syncPublishedSkills(ctx, local) {
+export async function syncPublishedSkills(ctx, local, options = {}) {
+  const token = options.token ?? activeWorkbenchUser.token
+  if (typeof token !== 'string' || token === '') return
+  const now = Date.now()
+  const lastSync = lastSkillSyncByToken.get(token) ?? 0
+  if (!options.force && now - lastSync < SKILL_SYNC_COOLDOWN_MS) return
+  lastSkillSyncByToken.set(token, now)
+  if (lastSkillSyncByToken.size > MAX_WORKBENCH_USERS) {
+    const oldest = lastSkillSyncByToken.keys().next()
+    if (!oldest.done) lastSkillSyncByToken.delete(oldest.value)
+  }
   try {
     // 以当前登录账号的身份取：服务端按“负责人看全部、其他人看团队 + 自己的”过滤。
     // 以前写死 actor=admin，依赖演示数据里恰好有个叫 admin 的账号，真实部署会 401。
-    const token = activeWorkbenchUser.token
-    if (typeof token !== 'string' || token === '') return
     const data = await serverJson('/skills/published', { token })
     const bucket = new Map()
     for (const skill of data.skills || []) {
@@ -457,6 +572,7 @@ export async function syncPublishedSkills(ctx, local) {
     }
     invalidateWorkbenchSkills()
   } catch (reason) {
+    if (lastSkillSyncByToken.get(token) === now) lastSkillSyncByToken.delete(token)
     ctx.logger?.warn?.(`[dsh-workbench] 团队技能同步失败：${reason instanceof Error ? reason.message : String(reason)}`)
   }
 }

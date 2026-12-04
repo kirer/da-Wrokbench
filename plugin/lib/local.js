@@ -1,10 +1,16 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import crypto from 'node:crypto'
 import { LOCAL_VERSION } from './config.js'
 import { httpError } from './util.js'
 
 export let baseDirOverride = null
+
+export function normalizePathKey(value) {
+  const resolved = path.resolve(value)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
 
 export function dshHome() {
   const home = process.env.DSH_HOME && process.env.DSH_HOME.trim() !== ''
@@ -19,14 +25,20 @@ export function localFile() {
 
 export function unsafeBaseDirReason(value) {
   const resolved = path.resolve(value)
-  if (resolved === path.parse(resolved).root) return '不能使用文件系统根目录'
+  if (normalizePathKey(resolved) === normalizePathKey(path.parse(resolved).root)) {
+    return '不能使用文件系统根目录'
+  }
   const home = path.resolve(os.homedir())
-  if (resolved === home) return '不能直接使用用户主目录'
+  if (normalizePathKey(resolved) === normalizePathKey(home)) return '不能直接使用用户主目录'
   // 不只拒绝这些目录本身，也拒绝它们的子目录：把顶级文件夹设成
-  // ~/.ssh/keys 会把私钥目录暴露给预览和文件夹接口。
-  const sensitive = ['.ssh', '.dsh', '.aws', '.config', '.gnupg', '.kube', '.docker']
-    .map(name => path.join(home, name))
-  if (sensitive.some(dir => isInside(dir, resolved))) return '不能使用用户主目录下的配置/密钥目录'
+  // ~/.ssh/keys 或 ~/AppData 会把私钥/宿主机配置暴露给预览和文件夹接口。
+  const sensitive = [
+    '.ssh', '.dsh', '.aws', '.config', '.gnupg', '.kube', '.docker',
+    'AppData', 'Local Settings',
+  ].map(name => path.join(home, name))
+  if (sensitive.some(dir => isInside(dir, resolved)) && !isInside(os.tmpdir(), resolved)) {
+    return '不能使用用户主目录下的配置/密钥目录'
+  }
   return ''
 }
 
@@ -139,22 +151,50 @@ export function refreshLocal(local) {
   } catch { /* 文件不存在或暂时不可读：保留当前内存状态 */ }
 }
 
-// 用 Atomics.wait 做同步休眠，给同步文件锁的重试提供退避（不阻塞事件循环太多）。
-const sleepCell = new Int32Array(new SharedArrayBuffer(4))
-function sleepSync(ms) {
-  try { Atomics.wait(sleepCell, 0, 0, ms) } catch { /* 环境不支持时直接退化为忙等 */ }
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+const RENAME_BACKOFF_MS = [10, 25, 50, 50, 50]
+
+function tmpLocalPath(file) {
+  return `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`
+}
+
+function renameWithRetrySync(tmp, file) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.renameSync(tmp, file)
+      return
+    } catch (reason) {
+      if (!reason || !RETRYABLE_RENAME_CODES.has(reason.code) || attempt >= RENAME_BACKOFF_MS.length) {
+        throw reason
+      }
+    }
+  }
+}
+
+async function renameWithRetryAsync(tmp, file) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fs.promises.rename(tmp, file)
+      return
+    } catch (reason) {
+      if (!reason || !RETRYABLE_RENAME_CODES.has(reason.code) || attempt >= RENAME_BACKOFF_MS.length) {
+        throw reason
+      }
+      await new Promise(resolve => setTimeout(resolve, RENAME_BACKOFF_MS[attempt]))
+    }
+  }
 }
 
 // 跨进程写锁：同一台机器可能跑多个 DSH 进程，local.json 不是单写者。用 mkdir 的
 // 原子性做互斥目录；进程崩溃留下的过期锁（>10s）自动回收，避免永久卡死。
-function acquireLocalLock(lockPath, timeoutMs) {
+function acquireLocalLockSync(lockPath, timeoutMs) {
   const deadline = Date.now() + timeoutMs
   for (;;) {
     try {
       fs.mkdirSync(lockPath)
       return true
     } catch (reason) {
-      if (!reason || reason.code !== 'EEXIST') return false
+      if (!reason || reason.code !== 'EEXIST') throw reason
       try {
         const stat = fs.statSync(lockPath)
         if (Date.now() - stat.mtimeMs > 10_000) {
@@ -162,18 +202,44 @@ function acquireLocalLock(lockPath, timeoutMs) {
           continue
         }
       } catch { /* 锁刚被释放 */ }
-      if (Date.now() > deadline) return false
-      sleepSync(5)
+      if (Date.now() >= deadline) {
+        throw httpError(503, '本机状态文件正忙，请稍后重试')
+      }
     }
   }
 }
 
-// 假定调用方已持锁：原子写入（临时文件 + rename）并刷新 mtime 戳。
+async function acquireLocalLockAsync(lockPath, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  let delay = 5
+  for (;;) {
+    try {
+      await fs.promises.mkdir(lockPath)
+      return true
+    } catch (reason) {
+      if (!reason || reason.code !== 'EEXIST') throw reason
+      try {
+        const stat = await fs.promises.stat(lockPath)
+        if (Date.now() - stat.mtimeMs > 10_000) {
+          try { await fs.promises.rmdir(lockPath) } catch { /* 别人刚好释放 */ }
+          continue
+        }
+      } catch { /* 锁刚被释放 */ }
+      if (Date.now() >= deadline) {
+        throw httpError(503, '本机状态文件正忙，请稍后重试')
+      }
+      await new Promise(resolve => setTimeout(resolve, delay))
+      delay = Math.min(delay * 2, 40)
+    }
+  }
+}
+
+// 假定调用方已持锁：原子写入（随机临时文件 + rename 重试）并刷新 mtime 戳。
 function writeLocalLocked(file, data) {
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+  const tmp = tmpLocalPath(file)
   try {
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 })
-    fs.renameSync(tmp, file)
+    renameWithRetrySync(tmp, file)
     try { fs.chmodSync(file, 0o600) } catch { /* best effort */ }
     try { localStamp = fs.statSync(file).mtimeMs } catch { localStamp = 0 }
   } finally {
@@ -181,16 +247,27 @@ function writeLocalLocked(file, data) {
   }
 }
 
+async function writeLocalLockedAsync(file, data) {
+  const tmp = tmpLocalPath(file)
+  try {
+    await fs.promises.writeFile(tmp, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 })
+    await renameWithRetryAsync(tmp, file)
+    try { await fs.promises.chmod(file, 0o600) } catch { /* best effort */ }
+    try { localStamp = (await fs.promises.stat(file)).mtimeMs } catch { localStamp = 0 }
+  } finally {
+    try { await fs.promises.unlink(tmp) } catch { /* 已被 rename 或不存在 */ }
+  }
+}
+
 export function saveLocal(data) {
   const file = localFile()
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
   const lockPath = `${file}.lock`
-  // 等待最多 200ms 拿锁；拿不到也照写（宁可并发写，也不能把改动丢掉）。
-  const locked = acquireLocalLock(lockPath, 200)
+  acquireLocalLockSync(lockPath, 200)
   try {
     writeLocalLocked(file, data)
   } finally {
-    if (locked) { try { fs.rmdirSync(lockPath) } catch { /* 已被回收 */ } }
+    try { fs.rmdirSync(lockPath) } catch { /* 已被回收 */ }
   }
 }
 
@@ -200,20 +277,51 @@ export function withLocalLock(local, mutator) {
   const file = localFile()
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
   const lockPath = `${file}.lock`
-  const locked = acquireLocalLock(lockPath, 800)
+  acquireLocalLockSync(lockPath, 800)
   try {
     refreshLocal(local)
     const result = mutator(local)
     writeLocalLocked(file, local)
     return result
   } finally {
-    if (locked) { try { fs.rmdirSync(lockPath) } catch { /* 已被回收 */ } }
+    try { fs.rmdirSync(lockPath) } catch { /* 已被回收 */ }
   }
+}
+
+let localAsyncQueue = Promise.resolve()
+
+export function withLocalLockAsync(local, mutator, timeoutMs = 1500) {
+  const run = async () => {
+    const file = localFile()
+    await fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
+    const lockPath = `${file}.lock`
+    await acquireLocalLockAsync(lockPath, timeoutMs)
+    try {
+      refreshLocal(local)
+      const result = await mutator(local)
+      await writeLocalLockedAsync(file, local)
+      return result
+    } finally {
+      try { await fs.promises.rmdir(lockPath) } catch { /* 已被回收 */ }
+    }
+  }
+  const next = localAsyncQueue.then(run, run)
+  localAsyncQueue = next.catch(() => {})
+  return next
 }
 
 export function localUser(data, userId) {
   if (!data.users[userId]) data.users[userId] = emptyLocalUser()
   return data.users[userId]
+}
+
+export function perUserBaseDir(userId) {
+  if (!['1', 'true', 'yes'].includes(String(process.env.DSH_WORKBENCH_PER_USER_DIRS || '').trim().toLowerCase())) {
+    return defaultBaseDir()
+  }
+  // 多人共用同一个 Host 时，未显式设置目录的用户也各自落到独立子目录。
+  // 已保存的 topLevelFolder 仍优先，见 baseDirFor。
+  return path.join(defaultBaseDir(), safeSegment(userId, 'user'))
 }
 
 export function baseDirFor(local, userId) {
@@ -222,7 +330,7 @@ export function baseDirFor(local, userId) {
     const stored = path.resolve(user.topLevelFolder)
     if (unsafeBaseDirReason(stored) === '') return stored
   }
-  return defaultBaseDir()
+  return perUserBaseDir(userId)
 }
 
 export function ensureBaseDir(local, userId) {
@@ -232,8 +340,9 @@ export function ensureBaseDir(local, userId) {
 }
 
 export function isInside(base, target) {
-  const relative = path.relative(path.resolve(base), path.resolve(target))
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))
+  const relative = path.relative(normalizePathKey(base), normalizePathKey(target))
+  return relative === ''
+    || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
 }
 
 // 目录穿越和符号链接是 host 侧最容易被忽略的边界：路径字符串在 base 内，
@@ -295,12 +404,12 @@ export function safeSegment(value, fallback = '未命名') {
   return cleaned
 }
 
-export function resolveAndCreateTopFolder(input, local, userId) {
+export function validateTopFolder(input, local, userId) {
   const raw = typeof input === 'string' ? input.trim() : ''
   if (raw === '') throw httpError(400, '顶级文件夹不能为空')
   const expanded = raw === '~'
     ? os.homedir()
-    : raw.startsWith('~/')
+    : (raw.startsWith('~/') || raw.startsWith('~\\'))
       ? path.join(os.homedir(), raw.slice(2))
       : raw
   const resolved = path.resolve(expanded)
@@ -312,6 +421,21 @@ export function resolveAndCreateTopFolder(input, local, userId) {
   // 从真正包含目标的根开始逐级查符号链接；不能用 os.homedir() 硬锚定，
   // 否则 DSH_WORKBENCH_BASE 指向 /workbench 这类家目录外路径时会被误拒。
   assertNoSymlinkBetween(containingRoot, resolved)
+  const exists = fs.existsSync(resolved)
+  let real = null
+  if (exists) {
+    if (!fs.statSync(resolved).isDirectory()) throw httpError(400, '顶级文件夹路径不是目录')
+    real = fs.realpathSync(resolved)
+    const realAllowed = allowedRoots.some(root => {
+      try { return isInside(fs.realpathSync(root), real) } catch { return false }
+    })
+    if (!realAllowed) throw httpError(403, '顶级文件夹的真实路径不在允许范围内')
+  }
+  return { resolved, exists, real, allowedRoots }
+}
+
+export function resolveAndCreateTopFolder(input, local, userId) {
+  const { resolved, allowedRoots } = validateTopFolder(input, local, userId)
   fs.mkdirSync(resolved, { recursive: true })
   if (!fs.statSync(resolved).isDirectory()) throw httpError(400, '顶级文件夹路径不是目录')
   // mkdir 之后再按真实路径校验一次，覆盖“目标是已存在的 symlink”这种情况。
@@ -439,17 +563,53 @@ export function listHtmlFiles(dirPath, baseDir, relativeBase) {
   return files.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
 }
 
+const DIR_SCAN_CACHE_TTL_MS = 2000
+const DIR_SCAN_CACHE_MAX = 500
+const dirScanCache = new Map()
+
+export function invalidateDirScanCache(folderPath = null) {
+  if (!folderPath) {
+    dirScanCache.clear()
+    return
+  }
+  const needle = normalizePathKey(folderPath)
+  for (const [key, entry] of dirScanCache.entries()) {
+    if (entry.folderKey === needle) dirScanCache.delete(key)
+  }
+}
+
+function cachedDirScan(kind, folderPath, baseDir, compute) {
+  const folderKey = normalizePathKey(folderPath)
+  const key = `${kind}:${folderKey}:${normalizePathKey(baseDir)}`
+  const now = Date.now()
+  const hit = dirScanCache.get(key)
+  if (hit && now - hit.at <= DIR_SCAN_CACHE_TTL_MS) {
+    return hit.files
+  }
+  const files = compute()
+  if (dirScanCache.size >= DIR_SCAN_CACHE_MAX) {
+    const oldest = dirScanCache.keys().next().value
+    if (oldest !== undefined) dirScanCache.delete(oldest)
+  }
+  dirScanCache.set(key, { at: now, folderKey, files })
+  return files
+}
+
 // 需求根目录保留给早期需求（设计稿直接放在根上）；新需求的设计稿在 design/，
 // 原型在 prototype/。两个目录分开扫描，原型不会混进设计交付里。
 export function listDesignFiles(folderPath, baseDir) {
-  const local = listHtmlFiles(folderPath, baseDir, folderPath)
-  const dedicated = listHtmlFiles(path.join(folderPath, DESIGN_DIR), baseDir, folderPath)
-  const seen = new Set(dedicated.map(file => file.relativePath))
-  return [...dedicated, ...local.filter(file => !seen.has(file.relativePath))]
+  return cachedDirScan('design', folderPath, baseDir, () => {
+    const local = listHtmlFiles(folderPath, baseDir, folderPath)
+    const dedicated = listHtmlFiles(path.join(folderPath, DESIGN_DIR), baseDir, folderPath)
+    const seen = new Set(dedicated.map(file => file.relativePath))
+    return [...dedicated, ...local.filter(file => !seen.has(file.relativePath))]
+  })
 }
 
 export function listPrototypeFiles(folderPath, baseDir) {
-  return listHtmlFiles(path.join(folderPath, PROTOTYPE_DIR), baseDir, folderPath)
+  return cachedDirScan('prototype', folderPath, baseDir, () =>
+    listHtmlFiles(path.join(folderPath, PROTOTYPE_DIR), baseDir, folderPath),
+  )
 }
 
 // 删除设计：清掉本机 design/（含样式素材）和需求根目录里的遗留设计稿。
@@ -488,6 +648,7 @@ export function removeLocalDesignFiles(folderPath, baseDir) {
       warnings.push(`删除 ${file.relativePath} 失败：${reason instanceof Error ? reason.message : String(reason)}`)
     }
   }
+  invalidateDirScanCache(folderPath)
   return { warnings }
 }
 

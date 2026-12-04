@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import { SERVER_URL, INTERNAL_TOKEN } from './config.js'
 import { httpError } from './util.js'
 import { defaultBaseDir } from './local.js'
@@ -25,36 +26,63 @@ export const LAST_SYNC_MAX = 2000
 export const PREVIEW_ASSET_CACHE_MAX = 500
 
 export const stateCache = new Map()
+export const stateInFlight = new Map()
 
 // 原型 / 测试报告的本机同步要扫目录，按用户最多每 10 秒跑一次。
 export const SYNC_INTERVAL_MS = 10_000
 
 export const lastSyncAt = new Map()
 
+export function clearUserSyncThrottle(userId) {
+  if (typeof userId === 'string' && userId !== '') {
+    lastSyncAt.delete(userId)
+  }
+}
+
 export function invalidateStateCache() {
   stateCache.clear()
 }
 
+function stateCacheKey(token) {
+  return crypto.createHash('sha256').update(String(token ?? '')).digest('hex')
+}
+
 export async function serverState(token, options = {}) {
-  const cached = stateCache.get(token)
+  const key = stateCacheKey(token)
+  const cached = stateCache.get(key)
   if (!options.fresh && cached && Date.now() - cached.at < STATE_CACHE_MS) {
+    stateCache.delete(key)
+    stateCache.set(key, cached)
     return cached.data
   }
-  // 带 If-None-Match 做条件请求：内容没变时服务端回 304，省掉大 JSON 的传输与序列化。
-  const headers = {}
-  if (!options.fresh && cached && cached.etag) headers['if-none-match'] = cached.etag
-  const result = await serverRaw('/state', { token, headers })
-  if (result.status === 304 && cached) {
-    stateCache.set(token, { at: Date.now(), data: cached.data, etag: cached.etag })
+  if (!options.fresh && stateInFlight.has(key)) {
+    return stateInFlight.get(key)
+  }
+  const task = (async () => {
+    // 带 If-None-Match 做条件请求：内容没变时服务端回 304，省掉大 JSON 的传输与序列化。
+    const headers = {}
+    if (!options.fresh && cached && cached.etag) headers['if-none-match'] = cached.etag
+    const result = await serverRaw('/state', { token, headers })
+    if (result.status === 304 && cached) {
+      stateCache.delete(key)
+      stateCache.set(key, { at: Date.now(), data: cached.data, etag: cached.etag })
+      capMap(stateCache, STATE_CACHE_MAX)
+      return cached.data
+    }
+    if (!result.ok) {
+      throw httpError(result.status, result.data?.error || `团队服务端返回 ${result.status}`)
+    }
+    stateCache.delete(key)
+    stateCache.set(key, { at: Date.now(), data: result.data, etag: result.etag })
     capMap(stateCache, STATE_CACHE_MAX)
-    return cached.data
+    return result.data
+  })()
+  stateInFlight.set(key, task)
+  try {
+    return await task
+  } finally {
+    if (stateInFlight.get(key) === task) stateInFlight.delete(key)
   }
-  if (!result.ok) {
-    throw httpError(result.status, result.data?.error || `团队服务端返回 ${result.status}`)
-  }
-  stateCache.set(token, { at: Date.now(), data: result.data, etag: result.etag })
-  capMap(stateCache, STATE_CACHE_MAX)
-  return result.data
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 20000
@@ -102,6 +130,7 @@ export async function serverRaw(route, options = {}) {
       signal: requestSignal(route, options),
     })
   } catch (reason) {
+    if (options.signal?.aborted) throw reason
     console.error('[dsh-workbench] upstream request failed', route, reason)
     const timeout = reason?.name === 'TimeoutError' || reason?.name === 'AbortError'
     throw httpError(timeout ? 504 : 503, timeout ? '团队服务端响应超时' : '团队服务端不可用')
@@ -111,16 +140,17 @@ export async function serverRaw(route, options = {}) {
     return { status: 304, ok: false, data: {}, etag: response.headers.get('etag') || '' }
   }
   if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {})
     throw httpError(502, '团队服务端返回了不允许的跳转')
   }
-  // 写操作成功：缓存的 /state、附件列表和“刚同步过”的标记都不再可信。
+  // 写操作成功：缓存的 /state 与附件列表不再可信（本机同步节流按用户按需清理）。
   if (method !== 'GET' && method !== 'HEAD' && response.ok) {
     invalidateStateCache()
     previewAssetCache.clear()
-    lastSyncAt.clear()
   }
   const declared = Number(response.headers.get('content-length'))
   if (Number.isFinite(declared) && declared > 12 * 1024 * 1024) {
+    await response.body?.cancel().catch(() => {})
     throw httpError(502, '团队服务端响应过大')
   }
   // 不能先 response.text() 再检查大小：分块/压缩响应会先被完整读进内存。
@@ -151,8 +181,19 @@ export async function serverRaw(route, options = {}) {
 export async function serverStream(route, options = {}) {
   const headers = {}
   if (options.token) headers.authorization = `Bearer ${options.token}`
-  const response = await fetch(`${SERVER_URL}${route}`, { headers, signal: options.signal, redirect: 'manual' })
-  return response
+  const connectTimeoutMs = Number(options.connectTimeoutMs) > 0 ? Number(options.connectTimeoutMs) : 15_000
+  const connectController = new AbortController()
+  const timer = setTimeout(() => {
+    connectController.abort(httpError(504, '实时事件流连接超时'))
+  }, connectTimeoutMs)
+  const signal = options.signal
+    ? AbortSignal.any([connectController.signal, options.signal])
+    : connectController.signal
+  try {
+    return await fetch(`${SERVER_URL}${route}`, { headers, signal, redirect: 'manual' })
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 export async function serverJson(route, options = {}) {
@@ -168,11 +209,9 @@ export function serverAs(actorId, route, method = 'GET', body) {
 }
 
 export async function authConfig() {
-  const config = await serverJson('/auth/config')
-  return {
-    ...config,
-    defaultBaseDir: defaultBaseDir(),
-  }
+  // 配置接口只返回团队服务端的公开认证信息；Mock 名单保留给登录页。
+  // 本机默认目录由 auth/session 按请求来源单独返回，避免从反代/容器泄漏路径。
+  return serverJson('/auth/config')
 }
 
 // 远端（反代/容器）只用于登录，不应拿到宿主机目录。顶级文件夹和每个需求的
@@ -182,9 +221,8 @@ export function withoutLocalPaths(payload) {
   const copy = { ...payload }
   delete copy.baseDir
   delete copy.defaultBaseDir
-  // mock 用户名单是「所有账号 id + 姓名 + 角色」，远端可访问时等于一份账号目录；
-  // 只有本机请求才需要它来渲染快速登录。
-  delete copy.mock
+  // config.mock 是服务端在 development/mock 模式下公开的测试用户列表，登录页依赖它。
+  // production 下服务端本身返回 null，不会通过这个接口泄漏账号目录。
   if (copy.user && typeof copy.user === 'object') {
     copy.user = {
       ...copy.user,

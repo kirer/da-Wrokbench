@@ -142,7 +142,9 @@ window.__ModuleLoader__.load({
   --text-2: var(--dsw-alias-label-secondary, #adb0b8);
   --text-3: var(--dsw-alias-label-tertiary, #9a9aa2);
   --text-4: var(--dsw-alias-label-tertiary, #6e6e76);
-  --text-inv: var(--dsw-alias-label-inverse, #17171a);
+  /* DSH 没有 label-inverse / button-primary-label，主色按钮上的文字用 label-primary-foreground：
+     浅色主题是白字（主色块是黑），深色主题是黑字（主色块是白）。 */
+  --text-inv: var(--dsw-alias-label-primary-foreground, #17171a);
 
   --primary: var(--dsw-alias-brand-primary, #6f9bf0);
   --primary-strong: var(--dsw-alias-brand-primary, #3563cc);
@@ -191,6 +193,21 @@ window.__ModuleLoader__.load({
   --shadow-pop: 0 16px 48px rgba(0,0,0,.55);
 
   --focus-ring: 0 0 0 2px var(--bg), 0 0 0 4px var(--primary-line);
+}
+@media (prefers-color-scheme: light) {
+  .dsh-wb-design {
+    --green: #047857;
+    --amber: #b45309;
+    --red: #b91c1c;
+    --violet: #6d28d9;
+    --st-idle: #52525b;
+    --st-prog: #1d4ed8;
+    --st-done: #047857;
+    --st-block: #b91c1c;
+    --st-na: #52525b;
+    --st-draft: #6d28d9;
+    --st-warn: #b45309;
+  }
 }
 .dsh-wb-design *, .dsh-wb-design *::before, .dsh-wb-design *::after { box-sizing: border-box; }
 .dsh-wb-design, .dsh-wb-design {
@@ -445,12 +462,17 @@ window.__ModuleLoader__.load({
 .dsh-wb-design .btn:hover { background: var(--surface-3); border-color: var(--line-3); }
 .dsh-wb-design .btn:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .dsh-wb-design .btn-primary {
-  background: var(--primary-strong);
-  border-color: var(--primary-strong);
-  color: var(--dsw-alias-bg-base, #fff);
+  background: var(--dsw-alias-button-primary-fill, var(--primary-strong));
+  border-color: var(--dsw-alias-button-primary-fill, var(--primary-strong));
+  /* DSH 没有 button-primary-label / label-inverse；主色块的颜色是「背景色的反色」，
+     所以按钮文字必须用 label-primary-foreground（深色主题下是黑字，浅色主题下是白字）。 */
+  color: var(--dsw-alias-label-primary-foreground, #fff);
   font-weight: var(--fw-semi);
 }
-.dsh-wb-design .btn-primary:hover { background: var(--primary-strong-h); border-color: var(--primary-strong-h); }
+.dsh-wb-design .btn-primary:hover {
+  background: var(--dsw-alias-button-primary-hover, var(--primary-strong-h));
+  border-color: var(--dsw-alias-button-primary-hover, var(--primary-strong-h));
+}
 .dsh-wb-design .btn-ghost { background: transparent; border-color: var(--line-2); color: var(--text-2); }
 .dsh-wb-design .btn-ghost:hover { background: var(--surface-2); color: var(--text); }
 .dsh-wb-design .btn-danger { background: var(--red-bg); border-color: var(--red-line); color: var(--st-block); }
@@ -461,7 +483,7 @@ window.__ModuleLoader__.load({
 .dsh-wb-design .btn-sm svg { width: 13px; height: 13px; }
 .dsh-wb-design .btn-icon { width: 32px; padding: 0; }
 .dsh-wb-design .btn-icon.btn-sm { width: 27px; }
-.dsh-wb-design .btn-disabled, .dsh-wb-design .btn:disabled { cursor: not-allowed; pointer-events: none; color: var(--text-3) !important; background: var(--surface-2); border-color: var(--line); opacity: 1; }
+.dsh-wb-design .btn-disabled, .dsh-wb-design .btn:disabled { cursor: not-allowed; color: var(--text-3) !important; background: var(--surface-2); border-color: var(--line); opacity: 1; }
 .dsh-wb-design .input, .dsh-wb-design .select, .dsh-wb-design .textarea {
   width: 100%;
   height: 32px;
@@ -714,8 +736,10 @@ window.__ModuleLoader__.load({
 .dsh-wb-design .empty .ico svg { width: 22px; height: 22px; }
 .dsh-wb-design .empty .t { font-size: var(--fs-14); color: var(--text); font-weight: var(--fw-med); margin-bottom: 5px; }
 .dsh-wb-design .empty .d { font-size: var(--fs-12); color: var(--text-3); max-width: 34ch; line-height: var(--lh-body); margin-bottom: 14px; }
-.dsh-wb-design .skeleton { background: linear-gradient(90deg, var(--surface-2) 25%, var(--surface-3) 37%, var(--surface-2) 63%); background-size: 400% 100%; animation: sk 1.4s ease infinite; border-radius: var(--r-xs); }
+.dsh-wb-design .skeleton { background: linear-gradient(90deg, var(--surface-2) 25%, var(--surface-3) 37%, var(--surface-2) 63%); background-size: 400% 100%; animation: dsh-wb-sk 1.4s ease infinite; border-radius: var(--r-xs); }
 @keyframes dsh-wb-sk{ 0% { background-position: 100% 50%; } 100% { background-position: 0 50%; } }
+@keyframes dsh-wb-spin{ to { transform: rotate(360deg); } }
+.dsh-wb-design .is-spinning { animation: dsh-wb-spin 0.9s linear infinite; }
 @media (prefers-reduced-motion: reduce){
 .dsh-wb-design .skeleton { animation: none; }
 }
@@ -779,7 +803,7 @@ window.__ModuleLoader__.load({
 .dsh-wb-design .composer-bar .spacer { flex: 1; }
 .dsh-wb-design .composer-chip { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border-radius: var(--r-xs); background: var(--surface-2); border: 1px solid var(--line); font-size: var(--fs-11); color: var(--text-2); }
 .dsh-wb-design .composer-chip svg { width: 12px; height: 12px; }
-.dsh-wb-design .send-btn { width: 28px; height: 28px; border-radius: var(--r-sm); background: var(--primary-strong); border: 0; color: var(--dsw-alias-bg-base, #fff); display: flex; align-items: center; justify-content: center; cursor: pointer; }
+.dsh-wb-design .send-btn { width: 28px; height: 28px; border-radius: var(--r-sm); background: var(--primary-strong); border: 0; color: var(--dsw-alias-label-primary-foreground, #fff); display: flex; align-items: center; justify-content: center; cursor: pointer; }
 .dsh-wb-design .send-btn svg { width: 15px; height: 15px; }
 .dsh-wb-design .rpanel {
   background: var(--panel);
@@ -953,24 +977,18 @@ window.__ModuleLoader__.load({
 .dsh-wb-design .pcard .pact.is-danger { color: var(--text-3); }
 .dsh-wb-design .pcard .pact.is-danger:hover { background: var(--red-bg); color: var(--red); }
 .dsh-wb-design .pcard .pact:focus-visible { outline: none; box-shadow: var(--focus-ring); }
-/* 认领面板：发布后各端在这里自己接活，不预先分配端和人。 */
-.dsh-wb-design .claim-entry { margin-top: 14px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); overflow: hidden; }
-.dsh-wb-design .ce-head { display: flex; align-items: center; gap: 8px; padding: 11px 14px; border-bottom: 1px solid var(--line); font-size: var(--fs-12); color: var(--text-2); }
-.dsh-wb-design .ce-head b { font-size: var(--fs-13); color: var(--text); font-weight: var(--fw-med); }
-.dsh-wb-design .ce-head .tiny { margin-left: auto; }
-.dsh-wb-design .ce-body { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 14px; }
-.dsh-wb-design .ce-item {
-  display: inline-flex; align-items: center; gap: 6px;
-  height: 32px; padding: 0 12px;
-  border: 1px solid var(--primary-line); border-radius: var(--r-pill);
-  background: var(--primary-bg); color: var(--primary);
-  font-size: var(--fs-12); cursor: pointer;
-  transition: background .12s var(--ease), color .12s var(--ease), border-color .12s var(--ease);
-}
-.dsh-wb-design .ce-item b { font-weight: 600; }
-.dsh-wb-design .ce-item .tiny { color: inherit; opacity: .7; }
-.dsh-wb-design .ce-item:hover { background: var(--primary); border-color: var(--primary); color: var(--dsw-alias-bg-base, #fff); }
-.dsh-wb-design .ce-item:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+/* 认领卡片：网格里最后一张，只有加号；点开列出当前身份能接的位置。 */
+.dsh-wb-design .ce-wrap { position: relative; display: flex; min-width: 0; }
+.dsh-wb-design .ce-blank { width: 100%; display: flex; align-items: center; justify-content: center; min-height: 76px; border: 1px dashed var(--line-3); border-radius: var(--r-md); background: var(--surface); color: var(--text-3); font: inherit; transition: border-color .12s var(--ease), color .12s var(--ease), background .12s var(--ease); }
+.dsh-wb-design button.ce-blank { cursor: pointer; }
+.dsh-wb-design button.ce-blank:hover, .dsh-wb-design .ce-blank.is-open { border-color: var(--primary-line); color: var(--primary); }
+.dsh-wb-design .ce-blank:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.dsh-wb-design .ce-backdrop { position: fixed; inset: 0; z-index: 70; background: transparent; }
+.dsh-wb-design .ce-menu { position: absolute; top: calc(100% + 8px); left: 0; right: 0; z-index: 71; padding: 6px; border: 1px solid var(--line-2); border-radius: var(--r-md); background: var(--surface); box-shadow: var(--shadow-2); display: flex; flex-direction: column; gap: 2px; }
+.dsh-wb-design .ce-menu-item { display: flex; align-items: center; gap: 8px; width: 100%; height: 34px; padding: 0 9px; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--text-2); font: inherit; font-size: var(--fs-12); text-align: left; cursor: pointer; }
+.dsh-wb-design .ce-menu-item:hover { background: var(--surface-2); color: var(--text); }
+.dsh-wb-design .ce-menu-item:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.dsh-wb-design .ce-menu-item svg { width: 13px; height: 13px; flex: none; color: var(--text-3); }
 /* 认领 / 改工期弹层：人天和结束日期两栏联动。 */
 .dsh-wb-design .work-plan { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
 .dsh-wb-design .work-plan .dsh-wb-field { display: flex; flex-direction: column; gap: 5px; font-size: 11px; color: var(--text-3); }
@@ -990,7 +1008,7 @@ window.__ModuleLoader__.load({
 .dsh-wb-design .pcard .kv2 dd { margin: 0; color: var(--text-2); display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 /* 待认领的位置：右上角的状态徽标换成可点的「认领」，确认后卡片写成本人。 */
 .dsh-wb-design .pcard .pclaim { flex: none; height: 22px; padding: 0 10px; border: 1px solid var(--primary-line); border-radius: 999px; background: var(--primary-bg); color: var(--primary); font-size: 12px; font-weight: 600; line-height: 1; cursor: pointer; transition: background .12s var(--ease), color .12s var(--ease), border-color .12s var(--ease); }
-.dsh-wb-design .pcard .pclaim:hover { background: var(--primary); border-color: var(--primary); color: var(--dsw-alias-bg-base, #fff); }
+.dsh-wb-design .pcard .pclaim:hover { background: var(--primary); border-color: var(--primary); color: var(--dsw-alias-label-primary-foreground, #fff); }
 .dsh-wb-design .pcard .pclaim:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .dsh-wb-design .pclaim-error { margin-top: 8px; color: var(--red); }
 /* 小卡片头只留图标、标题和徽标；长说明和右侧提示收起来，别把标题挤成两行。 */
@@ -1076,13 +1094,7 @@ window.__ModuleLoader__.load({
 .dsh-wb-design .dsh-wb-drawer-toggles{display:none}
 @media (max-width: 980px){
 .dsh-wb-design .win, .dsh-wb-design .win.has-panel { grid-template-columns: minmax(0, 1fr); }
-.dsh-wb-design .dsh-wb-drawer-toggles{display:flex;gap:6px;margin-right:8px}
-.dsh-wb-drawer-btn{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border:1px solid var(--line-2);border-radius:var(--r-sm);background:var(--surface);color:var(--text-2);cursor:pointer}
-.dsh-wb-design .rail,.dsh-wb-design .rpanel{position:fixed;top:0;bottom:0;z-index:70;display:flex;transition:transform var(--dur-2,180ms) var(--ease,ease);box-shadow:0 0 0 1px var(--line),0 20px 60px rgba(0,0,0,.4)}
-.dsh-wb-design .rail{left:0;transform:translateX(-102%)}
-.dsh-wb-design .rpanel{right:0;transform:translateX(102%)}
-.dsh-wb-design.drawer-left-open .rail{transform:translateX(0)}
-.dsh-wb-design.drawer-right-open .rpanel{transform:translateX(0)}
+.dsh-wb-design .dsh-wb-dock{position:fixed;top:0;right:0;bottom:0;z-index:70;width:min(400px,92vw);max-width:none;box-shadow:0 0 0 1px var(--line),0 20px 60px rgba(0,0,0,.4)}
 .dsh-wb-design .topbar { flex-wrap: wrap; height: auto; min-height: 52px; padding: 10px 20px; }
 .dsh-wb-design .plugnac { flex-wrap: wrap; row-gap: 4px; }
 .dsh-wb-design .page-head { flex-wrap: wrap; }
@@ -1137,7 +1149,7 @@ window.__ModuleLoader__.load({
 .dsh-wb-design .ob-steps .s { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-3); }
 .dsh-wb-design .ob-steps .s .dot { width: 20px; height: 20px; border-radius: 50%; border: 1px solid var(--line-3); display: flex; align-items: center; justify-content: center; font-family: var(--font-mono); font-size: 12px; }
 .dsh-wb-design .ob-steps .s.active { color: var(--text); }
-.dsh-wb-design .ob-steps .s.active .dot { background: var(--primary-strong); border-color: var(--primary-strong); color: var(--dsw-alias-bg-base, #fff); }
+.dsh-wb-design .ob-steps .s.active .dot { background: var(--primary-strong); border-color: var(--primary-strong); color: var(--dsw-alias-label-primary-foreground, #fff); }
 .dsh-wb-design .ob-steps .s.done .dot { background: #0f6b46; border-color: #0f6b46; color: #fff; }
 .dsh-wb-design .ob-steps .line { width: 24px; height: 1px; background: var(--line-2); }
 .dsh-wb-design .ob-panel { border: 1px solid var(--line-2); border-radius: var(--r-lg); background: var(--surface); padding: 22px 24px; }
@@ -1438,10 +1450,6 @@ window.__ModuleLoader__.load({
 .dsh-wb-design .section-hd .t{font-size:14px;font-weight:var(--fw-semi);color:var(--text)}
 .dsh-wb-design .section-hd .n{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:999px;background:var(--surface-2);border:1px solid var(--line);font-size:11px;color:var(--text-3);font-family:var(--font-mono)}
 .dsh-wb-design .section-hd .r{margin-left:auto;display:flex;align-items:center;gap:8px}
-.dsh-wb-design .btn.btn-primary{background:var(--primary-strong);border-color:var(--primary-strong);color:var(--dsw-alias-bg-base,#fff)}
-.dsh-wb-design .btn.btn-primary:hover{background:var(--primary-strong-h);border-color:var(--primary-strong-h)}
-.dsh-wb-design .btn.btn-ghost{background:transparent;border-color:var(--line-2);color:var(--text-2)}
-.dsh-wb-design .btn.btn-text{border-color:transparent;background:transparent;color:var(--text-2)}
 .dsh-wb-design .badge{display:inline-flex;align-items:center;gap:4px;height:18px;padding:0 6px;border-radius:4px;background:var(--surface-2);border:1px solid var(--line);font-size:10px;color:var(--text-3);white-space:nowrap}
 .dsh-wb-design .badge--live{background:var(--green-bg);border-color:var(--green-line);color:var(--st-done)}
 .dsh-wb-design .badge--mock{background:var(--amber-bg);border-color:var(--amber-line);color:var(--st-warn)}
@@ -1483,7 +1491,6 @@ window.__ModuleLoader__.load({
 .dsh-wb-design .req-detail-raw ul,.dsh-wb-design .req-detail-raw ol{margin:0 0 8px;padding-left:20px}
 .dsh-wb-design .req-detail-raw code{font-family:var(--font-mono);background:var(--surface-2);border:1px solid var(--line);padding:0 4px;border-radius:3px;font-size:11px}
 .dsh-wb-design .req-detail-raw pre{background:var(--bg);border:1px solid var(--line);border-radius:var(--r-sm);padding:10px;overflow:auto;font-family:var(--font-mono);font-size:11px}
-.dsh-wb-design .table-wrap{border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden;background:var(--surface)}
 .dsh-wb-design .table{width:100%;border-collapse:collapse}
 .dsh-wb-design .table th{height:34px;padding:0 12px;text-align:left;font-size:12px;font-weight:var(--fw-med);color:var(--text-3);background:var(--bg-elev);border-bottom:1px solid var(--line);white-space:nowrap}
 .dsh-wb-design .table td{height:48px;padding:7px 12px;border-bottom:1px solid var(--line);font-size:12px;color:var(--text-2);vertical-align:middle}
@@ -1504,7 +1511,7 @@ window.__ModuleLoader__.load({
   }
 }
 
-`
+`
     const DESIGN_LOGIN_CSS = String.raw`
 .dsh-wb-login .login { min-height: 100vh; display: grid; grid-template-columns: minmax(0,1fr) 600px; }
 .dsh-wb-login .brand { position: relative; background: var(--bg-elev); border-right: 1px solid var(--line); padding: 56px 60px; display: flex; flex-direction: column; overflow: hidden; }
@@ -1572,7 +1579,7 @@ window.__ModuleLoader__.load({
 .dsh-wb-login .auth-card .banner b{color:var(--text)}
 .dsh-wb-login .user-row .avatar{width:28px;height:28px;font-size:12px}
 .dsh-wb-login .auth-card .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border-radius:var(--r-sm);border:1px solid var(--line-2);background:var(--surface-2);color:var(--text);font-size:13px;font-weight:var(--fw-med);cursor:pointer}
-.dsh-wb-login .auth-card .btn-primary{background:var(--primary-strong);border-color:var(--primary-strong);color:var(--dsw-alias-bg-base,#fff)}
+.dsh-wb-login .auth-card .btn-primary{background:var(--primary-strong);border-color:var(--primary-strong);color: var(--dsw-alias-label-primary-foreground, #fff)}
 .dsh-wb-login .auth-card .btn-primary:hover{background:var(--primary-strong-h)}
 .dsh-wb-login .auth-card .btn-ghost{background:transparent;color:var(--text-2)}
 .dsh-wb-login .auth-card .btn:disabled{opacity:.6;cursor:not-allowed}
@@ -1580,7 +1587,7 @@ window.__ModuleLoader__.load({
 .dsh-wb-login .auth-error{margin-bottom:12px;padding:8px 10px;border:1px solid var(--red-line);border-radius:var(--r-sm);background:var(--red-bg);color:var(--st-block);font-size:12px}
 .dsh-wb-login .avatar{display:inline-flex;align-items:center;justify-content:center;border-radius:50%;color:#fff;font-weight:var(--fw-semi);flex:none}
 
-`
+`
 
     const DESIGN_ICONS = String.raw`
 <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
@@ -1661,12 +1668,13 @@ window.__ModuleLoader__.load({
   <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2"/></symbol>
 </svg>
 
-`
+`
 
     function DesignIcon({ name, size = 16, className = 'ic', ...rest }) {
-      // 图标精灵按需注入：第一次真正渲染图标时才把 <symbol> 塞进 body，
-      // 不再在样式装配阶段无条件注入，减少不需要时的首屏 DOM。
-      ensureDesignIcons()
+      // 图标精灵按需注入：在 effect 中把 <symbol> 塞进 body，避免渲染期副作用。
+      useEffect(() => {
+        ensureDesignIcons()
+      }, [])
       return h('svg', { className, width: size, height: size, 'aria-hidden': 'true', focusable: 'false', ...rest },
         h('use', { href: `#i-${name}` }))
     }
@@ -1696,19 +1704,38 @@ window.__ModuleLoader__.load({
       const blocks = []
       let index = 0
       let key = 0
+      const isTableRow = (value) => /^\s*\|.*\|\s*$/.test(value)
+      const isTableSep = (value) => /^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/.test(value)
+      const splitTableRow = (row) => {
+        const trimmed = row.trim().replace(/^\|/, '').replace(/\|$/, '')
+        const cells = []
+        let current = ''
+        let inCode = false
+        for (let i = 0; i < trimmed.length; i += 1) {
+          const ch = trimmed[i]
+          if (ch === '`') {
+            inCode = !inCode
+            current += ch
+          } else if (ch === '|' && !inCode) {
+            cells.push(current.trim())
+            current = ''
+          } else {
+            current += ch
+          }
+        }
+        cells.push(current.trim())
+        return cells
+      }
       while (index < lines.length) {
         const line = lines[index]
         if (/^\s*$/.test(line)) { index += 1; continue }
         // 表格：| a | b | 换行 | --- | --- | 换行若干数据行（产品文档常用）。
-        const isTableRow = (value) => /^\s*\|.*\|\s*$/.test(value)
-        const isTableSep = (value) => /^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/.test(value)
         if (isTableRow(line) && index + 1 < lines.length && isTableSep(lines[index + 1])) {
-          const splitRow = (row) => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => cell.trim())
-          const header = splitRow(line)
+          const header = splitTableRow(line)
           index += 2
           const rows = []
           while (index < lines.length && isTableRow(lines[index])) {
-            rows.push(splitRow(lines[index]))
+            rows.push(splitTableRow(lines[index]))
             index += 1
           }
           const headerCells = header.map((cell, ci) => h('th', { key: `th-${ci}` }, ...markdownInline(cell, `th${key}-${ci}`)))
@@ -1776,7 +1803,8 @@ window.__ModuleLoader__.load({
           && !/^\s*```/.test(lines[index])
           && !/^\s*>\s?/.test(lines[index])
           && !/^\s*\d+[.)]\s+/.test(lines[index])
-          && !/^\s*[-*+]\s+/.test(lines[index])) {
+          && !/^\s*[-*+]\s+/.test(lines[index])
+          && !(isTableRow(lines[index]) && index + 1 < lines.length && isTableSep(lines[index + 1]))) {
           paragraph.push(lines[index].trim())
           index += 1
         }
@@ -1791,8 +1819,10 @@ window.__ModuleLoader__.load({
     }
 
     function MarkdownText({ text, className = '' }) {
-      if (String(text ?? '').trim() === '') return null
-      return h('div', { className: `dsh-wb-md ${className}`.trim() }, markdownBlocks(text))
+      const normalized = String(text ?? '')
+      const blocks = useMemo(() => (normalized.trim() === '' ? null : markdownBlocks(normalized)), [normalized])
+      if (blocks === null) return null
+      return h('div', { className: `dsh-wb-md ${className}`.trim() }, blocks)
     }
 
     function ensureDesignIcons() {
@@ -1804,7 +1834,7 @@ window.__ModuleLoader__.load({
       host.style.cssText = 'position:absolute;width:0;height:0;overflow:hidden;pointer-events:none'
       host.innerHTML = DESIGN_ICONS
       document.body.appendChild(host)
-    }
+    }
     // 内嵌的 设计画布按 package-local chunk 懒加载；加载完再渲染右栏 tab。
     let designStudioState = { runtime: null, error: null }
     const designStudioListeners = new Set()
@@ -1868,6 +1898,7 @@ window.__ModuleLoader__.load({
         seq: ++commandToastSeq,
         kind: next.kind || 'info',
         name: next.name || '',
+        command: next.command === true,
         text: next.text || '',
         detail: next.detail || '',
       }
@@ -1985,7 +2016,7 @@ window.__ModuleLoader__.load({
 .dsh-wb-skill-list{border:1px solid var(--dsw-alias-border-l1);border-radius:8px;overflow:auto;min-height:0;background:var(--dsw-alias-bg-base)}
 .dsh-wb-skill-filter{display:flex;gap:5px;flex-wrap:wrap;padding:7px;border-bottom:1px solid var(--dsw-alias-border-l1);position:sticky;top:0;background:var(--dsw-alias-bg-base);z-index:1}
 .dsh-wb-skill-filter button{height:23px;padding:0 7px;border:1px solid var(--dsw-alias-border-l2);border-radius:999px;background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:10px;cursor:pointer}
-.dsh-wb-skill-filter button.is-on{background:var(--dsw-alias-brand-primary);border-color:transparent;color:var(--dsw-alias-bg-base,#fff);font-weight:600}
+.dsh-wb-skill-filter button.is-on{background:var(--dsw-alias-brand-primary);border-color:transparent;color: var(--dsw-alias-label-primary-foreground, #fff);font-weight:600}
 .dsh-wb-skill-item{display:flex;flex-direction:column;gap:2px;width:100%;text-align:left;border:0;border-bottom:1px solid var(--dsw-alias-border-l1);background:transparent;color:inherit;font:inherit;padding:8px 9px;cursor:pointer}
 .dsh-wb-skill-item:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dsh-wb-skill-item.is-selected{background:var(--dsw-alias-bg-layer-2);box-shadow:inset 2px 0 0 var(--dsw-alias-brand-primary)}
@@ -2012,7 +2043,7 @@ window.__ModuleLoader__.load({
 .dsh-wb-btn{height:30px;padding:0 11px;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-button-elevated-fill,var(--dsw-alias-bg-layer-1));color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
 .dsh-wb-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
 .dsh-wb-btn:disabled{opacity:.45;cursor:not-allowed}
-.dsh-wb-btn--primary{background:var(--dsw-alias-button-primary-fill,var(--dsw-alias-brand-primary));border-color:transparent;color:var(--dsw-alias-bg-base,#fff);font-weight:600}
+.dsh-wb-btn--primary{background:var(--dsw-alias-button-primary-fill,var(--dsw-alias-brand-primary));border-color:transparent;color: var(--dsw-alias-label-primary-foreground, #fff);font-weight:600}
 .dsh-wb-btn--primary:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover,var(--dsw-alias-brand-primary))}
 .dsh-wb-btn--ghost{background:transparent;border-color:transparent;color:var(--dsw-alias-label-tertiary);padding:0 6px}
 .dsh-wb-btn--ghost:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
@@ -2146,7 +2177,7 @@ window.__ModuleLoader__.load({
 .dsh-wb-auth-chips{display:flex;flex-wrap:wrap;gap:6px}
 .dsh-wb-auth-chip{height:28px;padding:0 11px;border:1px solid var(--dsw-alias-border-l2);border-radius:999px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;cursor:pointer}
 .dsh-wb-auth-chip:hover{border-color:var(--dsw-alias-border-selected)}
-.dsh-wb-auth-chip.is-on{background:var(--dsw-alias-brand-primary);border-color:transparent;color:var(--dsw-alias-bg-base,#fff);font-weight:600}
+.dsh-wb-auth-chip.is-on{background:var(--dsw-alias-brand-primary);border-color:transparent;color: var(--dsw-alias-label-primary-foreground, #fff);font-weight:600}
 .dsh-wb-auth-groups{display:flex;flex-direction:column;gap:10px}
 .dsh-wb-auth-group{border:1px solid var(--dsw-alias-border-l1);border-radius:9px;padding:10px 11px;background:var(--dsw-alias-bg-base)}
 .dsh-wb-auth-group-head{display:flex;align-items:center;gap:7px;margin-bottom:7px}
@@ -2590,7 +2621,7 @@ window.__ModuleLoader__.load({
 .dsh-wb-stat-value{font-size:22px;font-weight:600;letter-spacing:-.01em}
 .dsh-wb-btn{height:32px;font-size:13px;border-radius:6px;border:1px solid var(--dsw-alias-border-l2, #36363c);background:var(--dsw-alias-bg-layer-2, #2a2a2e);color:var(--dsw-alias-label-primary, #ededef)}
 .dsh-wb-btn:hover:not(:disabled){background:var(--dsw-alias-bg-layer-3, #333338);border-color:var(--dsw-alias-border-l3, #46474d)}
-.dsh-wb-btn--primary{background:var(--dsw-alias-button-primary-fill, #3563cc);border-color:var(--dsw-alias-button-primary-fill, #3563cc);color:var(--dsw-alias-bg-base,#fff);font-weight:600}
+.dsh-wb-btn--primary{background:var(--dsw-alias-button-primary-fill, #3563cc);border-color:var(--dsw-alias-button-primary-fill, #3563cc);color: var(--dsw-alias-label-primary-foreground, #fff);font-weight:600}
 .dsh-wb-btn--primary:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover, #3f6fd6);border-color:var(--dsw-alias-button-primary-hover, #3f6fd6)}
 .dsh-wb-btn--ghost{background:transparent;border-color:transparent;color:var(--dsw-alias-label-secondary, #adb0b8)}
 .dsh-wb-navbar{background:var(--dsw-alias-bg-base, #151517);border-bottom:1px solid var(--dsw-alias-border-l1, #2b2b30);min-height:52px;padding:0 24px;gap:18px}
@@ -2614,7 +2645,7 @@ window.__ModuleLoader__.load({
 .dsh-wb-seg button.is-on{background:var(--dsw-alias-bg-layer-1, #232326);color:var(--dsw-alias-label-primary, #ededef);box-shadow:0 1px 2px rgba(0,0,0,.35);font-weight:500}
 .dsh-wb-chip{height:20px;border-radius:4px;font-size:11px;font-weight:500}
 .dsh-wb-input,.dsh-wb-select{background:var(--dsw-alias-bg-layer-1, #232326);border:1px solid var(--dsw-alias-border-l2, #36363c);height:32px;border-radius:6px;color:var(--dsw-alias-label-primary, #ededef)}
-`
+`
 
     function ensureStyles() {
       if (typeof document === 'undefined') return
@@ -2645,8 +2676,13 @@ window.__ModuleLoader__.load({
     async function api(path, options = {}) {
       const { timeoutMs = 20000, signal: externalSignal, ...rest } = options
       const token = readToken()
+      const method = String(rest.method || 'GET').toUpperCase()
+      const desktopToken = (typeof window !== 'undefined' && typeof window.__DSH_DESKTOP_TOKEN__ === 'string')
+        ? window.__DSH_DESKTOP_TOKEN__.trim()
+        : ''
       const headers = {
-        ...(rest.body === undefined ? {} : { 'content-type': 'application/json' }),
+        ...((rest.body !== undefined || ['POST', 'PUT', 'PATCH'].includes(method)) ? { 'content-type': 'application/json' } : {}),
+        ...(desktopToken !== '' ? { 'x-dsh-desktop-token': desktopToken } : {}),
         ...(token !== '' ? { authorization: `Bearer ${token}` } : {}),
         ...(rest.headers || {}),
       }
@@ -2805,7 +2841,12 @@ window.__ModuleLoader__.load({
         inFlight: false,
         refs: 0,
         pollers: 0,
+        active: false,
+        pollEpoch: 0,
         timer: null,
+        abortController: null,
+        gcTimer: null,
+        lastFingerprint: null,
         failures: 0,
         onVisibility: null,
         eventSource: null,
@@ -2814,7 +2855,8 @@ window.__ModuleLoader__.load({
 
     // 轮询失败时按 2 的倍数退避（最长 30 秒），成功一次就回到基础间隔：
     // 服务端重启或断网时，别让每个打开的会话每 2.5 秒各打一次。
-    function schedulePoll(store, tick, baseDelay) {
+    function schedulePoll(store, tick, baseDelay, epoch) {
+      if (!store.active || store.pollEpoch !== epoch) return
       const failed = typeof store.snapshot.error === 'string' && store.snapshot.error !== ''
       store.failures = failed ? store.failures + 1 : 0
       const delay = store.failures === 0 ? baseDelay : Math.min(30000, baseDelay * 2 ** Math.min(store.failures, 4))
@@ -2828,38 +2870,78 @@ window.__ModuleLoader__.load({
 
     const workbenchStore = createDataStore({ state: null, error: null, loading: true })
 
+    function workbenchPollInterval() {
+      return workbenchStore.eventSource?.readyState === 1 ? 45000 : 3000
+    }
+
     async function reloadWorkbench() {
       const id = ++workbenchStore.requestId
+      if (workbenchStore.abortController !== null) workbenchStore.abortController.abort()
+      const controller = new AbortController()
+      workbenchStore.abortController = controller
       try {
-        const next = await api('state')
-        if (id !== workbenchStore.requestId) return
+        const next = await api('state', { signal: controller.signal })
+        if (controller.signal.aborted || id !== workbenchStore.requestId) return
+        const fp = JSON.stringify(next)
+        if (
+          fp === workbenchStore.lastFingerprint
+          && workbenchStore.snapshot.error === null
+          && workbenchStore.snapshot.loading === false
+        ) {
+          return
+        }
+        workbenchStore.lastFingerprint = fp
         emitStore(workbenchStore, { state: next, error: null, loading: false })
       } catch (reason) {
-        if (id !== workbenchStore.requestId) return
+        if (controller.signal.aborted || id !== workbenchStore.requestId) return
+        workbenchStore.lastFingerprint = null
         emitStore(workbenchStore, { error: reason instanceof Error ? reason.message : String(reason), loading: false })
+      } finally {
+        if (workbenchStore.abortController === controller) workbenchStore.abortController = null
       }
     }
 
     function startWorkbenchPolling() {
-      if (workbenchStore.timer !== null) return
+      if (workbenchStore.active) return
+      workbenchStore.active = true
+      const epoch = ++workbenchStore.pollEpoch
       const tick = () => {
+        if (!workbenchStore.active || workbenchStore.pollEpoch !== epoch) return
         if (workbenchStore.timer !== null) { clearTimeout(workbenchStore.timer); workbenchStore.timer = null }
-        if (workbenchStore.inFlight || document.visibilityState === 'hidden') { schedulePoll(workbenchStore, tick, 3000); return }
+        if (workbenchStore.inFlight || document.visibilityState === 'hidden') {
+          schedulePoll(workbenchStore, tick, workbenchPollInterval(), epoch)
+          return
+        }
         workbenchStore.inFlight = true
         void reloadWorkbench().finally(() => {
-          workbenchStore.inFlight = false
-          schedulePoll(workbenchStore, tick, 3000)
+          if (workbenchStore.pollEpoch === epoch) workbenchStore.inFlight = false
+          if (workbenchStore.active && workbenchStore.pollEpoch === epoch) {
+            schedulePoll(workbenchStore, tick, workbenchPollInterval(), epoch)
+          }
         })
       }
-      workbenchStore.onVisibility = () => { if (document.visibilityState === 'visible') tick() }
+      workbenchStore.onVisibility = () => {
+        if (workbenchStore.active && workbenchStore.pollEpoch === epoch && document.visibilityState === 'visible') {
+          tick()
+        }
+      }
       document.addEventListener('visibilitychange', workbenchStore.onVisibility)
       tick()
     }
 
     function stopWorkbenchPolling() {
-      if (workbenchStore.timer === null) return
-      clearTimeout(workbenchStore.timer)
-      workbenchStore.timer = null
+      workbenchStore.active = false
+      workbenchStore.pollEpoch += 1
+      workbenchStore.inFlight = false
+      workbenchStore.requestId += 1
+      if (workbenchStore.timer !== null) {
+        clearTimeout(workbenchStore.timer)
+        workbenchStore.timer = null
+      }
+      if (workbenchStore.abortController !== null) {
+        workbenchStore.abortController.abort()
+        workbenchStore.abortController = null
+      }
       if (workbenchStore.onVisibility !== null) {
         document.removeEventListener('visibilitychange', workbenchStore.onVisibility)
         workbenchStore.onVisibility = null
@@ -2890,8 +2972,12 @@ window.__ModuleLoader__.load({
     // 切换账号（或退出登录）时清掉内存里的工作台数据和需求缓存，避免短暂显示上一个账号的内容。
     function resetDataCaches() {
       workbenchStore.requestId += 1
+      workbenchStore.lastFingerprint = null
       stopWorkbenchStream()
       emitStore(workbenchStore, { state: null, error: null, loading: true })
+      if (typeof promptRefreshed !== 'undefined' && typeof promptRefreshed.clear === 'function') promptRefreshed.clear()
+      if (typeof greetingRequested !== 'undefined' && typeof greetingRequested.clear === 'function') greetingRequested.clear()
+      if (typeof greetingUpgraded !== 'undefined' && typeof greetingUpgraded.clear === 'function') greetingUpgraded.clear()
       // 预览票据绑在上一个账号上：票据会让宿主按上一个用户的 baseDir 解析
       // 本机文件。不清理，B 在 A 登出后的 120 秒内登录会看到 A 的需求目录。
       previewTickets.clear()
@@ -2903,6 +2989,7 @@ window.__ModuleLoader__.load({
       // store 清空，正在运行的轮询器会用新 token 重新取数。
       for (const store of requirementStores.values()) {
         store.requestId += 1
+        store.lastFingerprint = null
         emitStore(store, {
           requirement: null,
           error: null,
@@ -2938,10 +3025,6 @@ window.__ModuleLoader__.load({
       const key = typeof sessionId === 'string' ? sessionId : ''
       let store = requirementStores.get(key)
       if (store === undefined) {
-        // 先清掉所有不再被引用的旧 store，避免频繁切换会话时堆积。
-        for (const [oldKey, old] of requirementStores) {
-          if (old.refs <= 0 && old.timer === null) requirementStores.delete(oldKey)
-        }
         store = createDataStore({ sid: key, requirement: null, error: null, loading: key !== '' })
         store.key = key
         requirementStores.set(key, store)
@@ -2950,43 +3033,83 @@ window.__ModuleLoader__.load({
     }
 
     async function reloadRequirementStore(store, sessionId) {
+      if (store.abortController !== null) store.abortController.abort()
       if (typeof sessionId !== 'string' || sessionId === '') {
         store.requestId += 1
+        store.abortController = null
+        store.lastFingerprint = null
         emitStore(store, { sid: '', requirement: null, error: null, loading: false })
         return
       }
       const id = ++store.requestId
+      const controller = new AbortController()
+      store.abortController = controller
       if (store.snapshot.requirement === null) emitStore(store, { loading: true })
       try {
-        const body = await api(`requirement?sessionId=${encodeURIComponent(sessionId)}`)
-        if (id !== store.requestId) return
-        emitStore(store, { sid: sessionId, requirement: body.requirement ?? null, error: null, loading: false })
+        const body = await api(`requirement?sessionId=${encodeURIComponent(sessionId)}`, { signal: controller.signal })
+        if (controller.signal.aborted || id !== store.requestId) return
+        const nextReq = body.requirement ?? null
+        const fp = JSON.stringify(nextReq)
+        if (
+          fp === store.lastFingerprint
+          && store.snapshot.sid === sessionId
+          && store.snapshot.error === null
+          && store.snapshot.loading === false
+        ) {
+          return
+        }
+        store.lastFingerprint = fp
+        emitStore(store, { sid: sessionId, requirement: nextReq, error: null, loading: false })
       } catch (reason) {
-        if (id !== store.requestId) return
+        if (controller.signal.aborted || id !== store.requestId) return
+        store.lastFingerprint = null
         emitStore(store, { sid: sessionId, error: reason instanceof Error ? reason.message : String(reason), loading: false })
+      } finally {
+        if (store.abortController === controller) store.abortController = null
       }
     }
 
     function startRequirementPolling(store, sessionId) {
-      if (store.timer !== null || sessionId === '') return
+      if (store.active || sessionId === '') return
+      store.active = true
+      const epoch = ++store.pollEpoch
       const tick = () => {
+        if (!store.active || store.pollEpoch !== epoch) return
         if (store.timer !== null) { clearTimeout(store.timer); store.timer = null }
-        if (store.inFlight || document.visibilityState === 'hidden') { schedulePoll(store, tick, 2500); return }
+        if (store.inFlight || document.visibilityState === 'hidden') {
+          schedulePoll(store, tick, 2500, epoch)
+          return
+        }
         store.inFlight = true
         void reloadRequirementStore(store, sessionId).finally(() => {
-          store.inFlight = false
-          schedulePoll(store, tick, 2500)
+          if (store.pollEpoch === epoch) store.inFlight = false
+          if (store.active && store.pollEpoch === epoch) {
+            schedulePoll(store, tick, 2500, epoch)
+          }
         })
       }
-      store.onVisibility = () => { if (document.visibilityState === 'visible') tick() }
+      store.onVisibility = () => {
+        if (store.active && store.pollEpoch === epoch && document.visibilityState === 'visible') {
+          tick()
+        }
+      }
       document.addEventListener('visibilitychange', store.onVisibility)
       tick()
     }
 
     function stopRequirementPolling(store) {
-      if (store.timer === null) return
-      clearTimeout(store.timer)
-      store.timer = null
+      store.active = false
+      store.pollEpoch += 1
+      store.inFlight = false
+      store.requestId += 1
+      if (store.timer !== null) {
+        clearTimeout(store.timer)
+        store.timer = null
+      }
+      if (store.abortController !== null) {
+        store.abortController.abort()
+        store.abortController = null
+      }
       if (store.onVisibility !== null) {
         document.removeEventListener('visibilitychange', store.onVisibility)
         store.onVisibility = null
@@ -2998,6 +3121,7 @@ window.__ModuleLoader__.load({
       const store = requirementStoreFor(sessionId)
       const [snapshot, setSnapshot] = useState(store.snapshot)
       useEffect(() => {
+        if (store.gcTimer !== null) { clearTimeout(store.gcTimer); store.gcTimer = null }
         setSnapshot(store.snapshot)
         const listener = () => setSnapshot(store.snapshot)
         store.listeners.add(listener)
@@ -3018,10 +3142,12 @@ window.__ModuleLoader__.load({
           }
           // 页面离开后没人再读这个会话：延迟 5 秒回收，给频繁切换留一点余量，
           // 期间如果又被重新进入则保留，避免反复重建轮询器。
-          if (store.refs <= 0 && store.timer === null) {
+          if (store.refs <= 0 && !store.active && store.timer === null) {
             const dying = store
-            setTimeout(() => {
-              if (dying.refs <= 0 && dying.timer === null) requirementStores.delete(dying.key)
+            if (dying.gcTimer !== null) clearTimeout(dying.gcTimer)
+            dying.gcTimer = setTimeout(() => {
+              dying.gcTimer = null
+              if (dying.refs <= 0 && !dying.active && dying.timer === null) requirementStores.delete(dying.key)
             }, 5000)
           }
         }
@@ -3053,7 +3179,7 @@ window.__ModuleLoader__.load({
         clearTimeout(timer)
       }
     }
-
+
     // ---------------------------------------------------------------------
     // Small helpers
     // ---------------------------------------------------------------------
@@ -3175,6 +3301,12 @@ window.__ModuleLoader__.load({
       return next
     }
 
+    function localDayIso(value = new Date()) {
+      const date = value instanceof Date ? value : parseDay(value)
+      if (date === null || Number.isNaN(date.getTime())) return ''
+      return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+    }
+
     // 日历日差：end - start（同一天为 0）。
     function daysBetween(start, end) {
       if (start === null || end === null) return 0
@@ -3285,12 +3417,14 @@ window.__ModuleLoader__.load({
         })
       } catch (_) { /* the requirement is already unusable; the next poll shows it */ }
     }
-
+
     // ---------------------------------------------------------------------
     // Main panel
     // ---------------------------------------------------------------------
 
     let modalSeq = 0
+    const modalStack = []
+    let bodyOverflowBeforeModals = ''
 
     function useModalBehavior(onClose, canClose = true) {
       const dialogRef = useRef(null)
@@ -3303,6 +3437,12 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         const dialog = dialogRef.current
         if (dialog === null) return undefined
+        const token = { id: ++modalSeq, closeRef, canCloseRef }
+        modalStack.push(token)
+        if (modalStack.length === 1) {
+          bodyOverflowBeforeModals = document.body.style.overflow
+          document.body.style.overflow = 'hidden'
+        }
         const previous = document.activeElement
         const focusables = () => Array.from(dialog.querySelectorAll(
           'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
@@ -3313,6 +3453,7 @@ window.__ModuleLoader__.load({
           target.focus()
         }, 0)
         const onKeyDown = (event) => {
+          if (modalStack[modalStack.length - 1] !== token) return
           if (event.key === 'Escape') {
             if (canCloseRef.current) {
               event.preventDefault()
@@ -3339,12 +3480,14 @@ window.__ModuleLoader__.load({
           }
         }
         document.addEventListener('keydown', onKeyDown, true)
-        const previousOverflow = document.body.style.overflow
-        document.body.style.overflow = 'hidden'
         return () => {
           clearTimeout(focusTimer)
           document.removeEventListener('keydown', onKeyDown, true)
-          document.body.style.overflow = previousOverflow
+          const idx = modalStack.indexOf(token)
+          if (idx >= 0) modalStack.splice(idx, 1)
+          if (modalStack.length === 0) {
+            document.body.style.overflow = bodyOverflowBeforeModals
+          }
           if (previous && typeof previous.focus === 'function' && document.contains(previous)) previous.focus()
         }
       }, [])
@@ -3405,7 +3548,9 @@ window.__ModuleLoader__.load({
           if (background.trim() !== '') {
             try {
               await api(`requirements/${encodeURIComponent(requirement.id)}/document`, { method: 'POST', body: JSON.stringify({ body: background.trim() }) })
-            } catch { /* 背景写入失败不影响需求创建 */ }
+            } catch {
+              onToast('需求已创建，但补充背景保存失败，请进入需求后补写', true)
+            }
           }
           setStep('准备迭代目录')
           const done = await finishRequirementCreation(ctx, requirement, state)
@@ -3422,19 +3567,25 @@ window.__ModuleLoader__.load({
       }, [title, background, busy, ctx, onCreated, onToast, state])
 
       return h('div', { className: 'dsh-wb-overlay', ...modal.overlayProps },
-        h('div', { className: 'dsh-wb-dialog', ...modal.dialogProps },
+        h('form', {
+          className: 'dsh-wb-dialog',
+          ...modal.dialogProps,
+          onSubmit: (event) => { event.preventDefault(); void submit() },
+        },
           h('h2', { id: modal.titleId }, '新建需求'),
           h('p', null, `迭代 ${state.iteration?.code ?? '—'} · 只填需求名称；创建后在会话里说清楚背景、页面和验收，模型会整理进需求文档。`),
-          h('input', {
-            ref: inputRef,
-            className: 'dsh-wb-input',
-            value: title,
-            placeholder: '例如：会员积分改版',
-            maxLength: 200,
-            disabled: busy,
-            onChange: (event) => setTitle(event.target.value),
-            onKeyDown: (event) => { if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) void submit() },
-          }),
+          h('label', { className: 'dsh-wb-field' },
+            h('span', { className: 'dsh-wb-note' }, '需求名称'),
+            h('input', {
+              ref: inputRef,
+              className: 'dsh-wb-input',
+              value: title,
+              placeholder: '例如：会员积分改版',
+              maxLength: 200,
+              disabled: busy,
+              onChange: (event) => setTitle(event.target.value),
+            }),
+          ),
           h('details', { className: 'dsh-wb-note', style: { marginTop: '8px' } },
             h('summary', { style: { cursor: 'pointer' } }, '补充背景（可选）'),
             h('textarea', {
@@ -3453,7 +3604,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dsh-wb-note', style: { marginTop: '10px' } }, `顶级文件夹：${state.baseDir}`),
           h('div', { className: 'dsh-wb-dialog-actions' },
             h('button', { className: 'dsh-wb-btn', type: 'button', disabled: busy, onClick: onClose }, '取消'),
-            h('button', { className: 'dsh-wb-btn dsh-wb-btn--primary', type: 'button', disabled: busy || title.trim() === '', onClick: submit }, busy ? '创建中…' : '创建需求'),
+            h('button', { className: 'dsh-wb-btn dsh-wb-btn--primary', type: 'submit', disabled: busy || title.trim() === '' }, busy ? '创建中…' : '创建需求'),
           ),
         ),
       )
@@ -3507,34 +3658,44 @@ window.__ModuleLoader__.load({
       }, [busy, name, description, editing, project, onSubmit, onToast, onClose])
 
       return h('div', { className: 'dsh-wb-overlay', ...modal.overlayProps },
-        h('div', { className: 'dsh-wb-dialog', ...modal.dialogProps },
+        h('form', {
+          className: 'dsh-wb-dialog',
+          ...modal.dialogProps,
+          onSubmit: (event) => { event.preventDefault(); void submit() },
+        },
           h('h2', { id: modal.titleId }, editing ? `项目设置 · ${project.name}` : '新建项目'),
           h('p', null, editing
             ? '改名只影响展示，项目下的迭代、需求和会话都保持不变。'
             : '项目是迭代的上一层：新建后自动切换过去，之后建的迭代都挂在这个项目下。'),
           h('div', { style: { display: 'grid', gap: '8px' } },
-            h('input', {
-              ref: nameRef,
-              className: 'dsh-wb-input',
-              value: name,
-              placeholder: '项目名称，例如 会员增长',
-              maxLength: 40,
-              disabled: busy,
-              onChange: event => setName(event.target.value),
-            }),
-            h('input', {
-              className: 'dsh-wb-input',
-              value: description,
-              placeholder: '一句话说明（可选）',
-              maxLength: 120,
-              disabled: busy,
-              onChange: event => setDescription(event.target.value),
-            }),
+            h('label', { className: 'dsh-wb-field' },
+              h('span', { className: 'dsh-wb-note' }, '项目名称'),
+              h('input', {
+                ref: nameRef,
+                className: 'dsh-wb-input',
+                value: name,
+                placeholder: '项目名称，例如 会员增长',
+                maxLength: 40,
+                disabled: busy,
+                onChange: event => setName(event.target.value),
+              }),
+            ),
+            h('label', { className: 'dsh-wb-field' },
+              h('span', { className: 'dsh-wb-note' }, '项目说明（可选）'),
+              h('input', {
+                className: 'dsh-wb-input',
+                value: description,
+                placeholder: '一句话说明（可选）',
+                maxLength: 120,
+                disabled: busy,
+                onChange: event => setDescription(event.target.value),
+              }),
+            ),
           ),
           error !== '' ? h('div', { className: 'dsh-wb-dialog-err' }, error) : null,
           h('div', { className: 'dsh-wb-dialog-actions' },
             h('button', { className: 'dsh-wb-btn', type: 'button', disabled: busy, onClick: onClose }, '取消'),
-            h('button', { className: 'dsh-wb-btn dsh-wb-btn--primary', type: 'button', disabled: busy || name.trim() === '', onClick: () => { void submit() } },
+            h('button', { className: 'dsh-wb-btn dsh-wb-btn--primary', type: 'submit', disabled: busy || name.trim() === '' },
               busy ? '保存中…' : editing ? '保存' : '创建项目'),
           ),
         ),
@@ -3550,13 +3711,12 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState('')
       const codeRef = useRef(null)
       const modal = useModalBehavior(onClose, !busy)
-      const fmtDate = (value) => value.toISOString().slice(0, 10)
       const applyWeeks = (weeks) => {
-        const start = startDate !== '' ? startDate : fmtDate(new Date())
-        const base = new Date(`${start}T00:00:00`)
-        if (Number.isNaN(base.getTime())) return
+        const start = startDate !== '' ? startDate : localDayIso(new Date())
+        const base = parseDay(start)
+        if (base === null) return
         setStartDate(start)
-        setEndDate(fmtDate(new Date(base.getTime() + weeks * 7 * 86400000)))
+        setEndDate(localDayIso(addDays(base, weeks * 7)))
       }
       const dateInvalid = startDate !== '' && endDate !== '' && endDate < startDate
 
@@ -3593,30 +3753,46 @@ window.__ModuleLoader__.load({
       }, [busy, code, name, startDate, endDate, dateInvalid, onReload, onToast, onClose, state.baseDir, state.project])
 
       return h('div', { className: 'dsh-wb-overlay', ...modal.overlayProps },
-        h('div', { className: 'dsh-wb-dialog', ...modal.dialogProps },
+        h('form', {
+          className: 'dsh-wb-dialog',
+          ...modal.dialogProps,
+          onSubmit: (event) => { event.preventDefault(); void submit() },
+        },
           h('h2', { id: modal.titleId }, '新建迭代'),
           h('p', null, `在「${state.project?.name ?? '当前项目'}」下新建迭代。创建后自动切换到新迭代，并在当前用户的顶级文件夹下建同名目录。需求编号使用迭代编码的短码。`),
           h('div', { style: { display: 'grid', gap: '8px' } },
-            h('input', {
-              ref: codeRef,
-              className: 'dsh-wb-input',
-              value: code,
-              placeholder: '迭代编码，例如 2026-S12',
-              maxLength: 40,
-              disabled: busy,
-              onChange: (event) => setCode(event.target.value),
-            }),
-            h('input', {
-              className: 'dsh-wb-input',
-              value: name,
-              placeholder: '迭代名称，例如 双十二会员增长',
-              maxLength: 80,
-              disabled: busy,
-              onChange: (event) => setName(event.target.value),
-            }),
+            h('label', { className: 'dsh-wb-field' },
+              h('span', { className: 'dsh-wb-note' }, '迭代编码'),
+              h('input', {
+                ref: codeRef,
+                className: 'dsh-wb-input',
+                value: code,
+                placeholder: '迭代编码，例如 2026-S12',
+                maxLength: 40,
+                disabled: busy,
+                onChange: (event) => setCode(event.target.value),
+              }),
+            ),
+            h('label', { className: 'dsh-wb-field' },
+              h('span', { className: 'dsh-wb-note' }, '迭代名称（可选）'),
+              h('input', {
+                className: 'dsh-wb-input',
+                value: name,
+                placeholder: '迭代名称，例如 双十二会员增长',
+                maxLength: 80,
+                disabled: busy,
+                onChange: (event) => setName(event.target.value),
+              }),
+            ),
             h('div', { style: { display: 'flex', gap: '8px' } },
-              h('input', { className: 'dsh-wb-input', type: 'date', value: startDate, disabled: busy, onChange: (event) => setStartDate(event.target.value) }),
-              h('input', { className: 'dsh-wb-input', type: 'date', value: endDate, disabled: busy, onChange: (event) => setEndDate(event.target.value) }),
+              h('label', { className: 'dsh-wb-field', style: { flex: 1 } },
+                h('span', { className: 'dsh-wb-note' }, '开始日期'),
+                h('input', { className: 'dsh-wb-input', type: 'date', value: startDate, disabled: busy, onChange: (event) => setStartDate(event.target.value) }),
+              ),
+              h('label', { className: 'dsh-wb-field', style: { flex: 1 } },
+                h('span', { className: 'dsh-wb-note' }, '结束日期'),
+                h('input', { className: 'dsh-wb-input', type: 'date', value: endDate, disabled: busy, onChange: (event) => setEndDate(event.target.value) }),
+              ),
             ),
             h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
               h('button', { className: 'dsh-wb-btn', type: 'button', disabled: busy, onClick: () => applyWeeks(2) }, '两周迭代'),
@@ -3628,7 +3804,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dsh-wb-note', style: { marginTop: '10px' } }, `顶级文件夹：${state.baseDir}`),
           h('div', { className: 'dsh-wb-dialog-actions' },
             h('button', { className: 'dsh-wb-btn', type: 'button', disabled: busy, onClick: onClose }, '取消'),
-            h('button', { className: 'dsh-wb-btn dsh-wb-btn--primary', type: 'button', disabled: busy || code.trim() === '' || dateInvalid, onClick: () => { void submit() } }, busy ? '创建中…' : '创建迭代'),
+            h('button', { className: 'dsh-wb-btn dsh-wb-btn--primary', type: 'submit', disabled: busy || code.trim() === '' || dateInvalid }, busy ? '创建中…' : '创建迭代'),
           ),
         ),
       )
@@ -3644,7 +3820,9 @@ window.__ModuleLoader__.load({
       const [confirmArchive, setConfirmArchive] = useState(false)
       const [busy, setBusy] = useState('')
       const modal = useModalBehavior(onClose, busy === '')
+      const dateInvalid = startDate !== '' && endDate !== '' && endDate < startDate
       const save = async (patch = {}) => {
+        if (busy !== '' || name.trim() === '' || dateInvalid) return
         setBusy('save')
         try {
           await api(`iterations/${encodeURIComponent(iteration.id)}`, {
@@ -3674,19 +3852,39 @@ window.__ModuleLoader__.load({
         }
       }
       return h('div', { className: 'dsh-wb-overlay', ...modal.overlayProps },
-        h('div', { className: 'dsh-wb-dialog', ...modal.dialogProps },
+        h('form', {
+          className: 'dsh-wb-dialog',
+          ...modal.dialogProps,
+          onSubmit: (event) => { event.preventDefault(); void save() },
+        },
           h('h2', { id: modal.titleId }, `迭代设置 · ${iteration.code}`),
           h('p', null, '归档只从切换列表隐藏，历史需求和会话仍保留。'),
           h('div', { style: { display: 'grid', gap: '8px' } },
-            h('input', { className: 'dsh-wb-input', value: name, placeholder: '迭代名称', maxLength: 80, onChange: (event) => setName(event.target.value) }),
-            h('input', { className: 'dsh-wb-input', value: phase, placeholder: '阶段，例如 需求 / 开发', maxLength: 80, onChange: (event) => setPhase(event.target.value) }),
-            h('select', { className: 'dsh-wb-select', value: status, onChange: (event) => setStatus(event.target.value) },
-              Object.entries(ITERATION_STATUS_LABELS).map(([value, label]) => h('option', { key: value, value }, label)),
+            h('label', { className: 'dsh-wb-field' },
+              h('span', { className: 'dsh-wb-note' }, '迭代名称'),
+              h('input', { className: 'dsh-wb-input', value: name, placeholder: '迭代名称', maxLength: 80, disabled: busy !== '', onChange: (event) => setName(event.target.value) }),
+            ),
+            h('label', { className: 'dsh-wb-field' },
+              h('span', { className: 'dsh-wb-note' }, '当前阶段'),
+              h('input', { className: 'dsh-wb-input', value: phase, placeholder: '阶段，例如 需求 / 开发', maxLength: 80, disabled: busy !== '', onChange: (event) => setPhase(event.target.value) }),
+            ),
+            h('label', { className: 'dsh-wb-field' },
+              h('span', { className: 'dsh-wb-note' }, '迭代状态'),
+              h('select', { className: 'dsh-wb-select', value: status, disabled: busy !== '', onChange: (event) => setStatus(event.target.value) },
+                Object.entries(ITERATION_STATUS_LABELS).map(([value, label]) => h('option', { key: value, value }, label)),
+              ),
             ),
             h('div', { style: { display: 'flex', gap: '8px' } },
-              h('input', { className: 'dsh-wb-input', type: 'date', value: startDate, onChange: (event) => setStartDate(event.target.value) }),
-              h('input', { className: 'dsh-wb-input', type: 'date', value: endDate, onChange: (event) => setEndDate(event.target.value) }),
+              h('label', { className: 'dsh-wb-field', style: { flex: 1 } },
+                h('span', { className: 'dsh-wb-note' }, '开始日期'),
+                h('input', { className: 'dsh-wb-input', type: 'date', value: startDate, disabled: busy !== '', onChange: (event) => setStartDate(event.target.value) }),
+              ),
+              h('label', { className: 'dsh-wb-field', style: { flex: 1 } },
+                h('span', { className: 'dsh-wb-note' }, '结束日期'),
+                h('input', { className: 'dsh-wb-input', type: 'date', value: endDate, disabled: busy !== '', onChange: (event) => setEndDate(event.target.value) }),
+              ),
             ),
+            dateInvalid ? h('div', { className: 'dsh-wb-dialog-err' }, '结束日期不能早于开始日期') : null,
             h('div', { className: 'dsh-wb-note' }, '自动排期从迭代开始日起算；改开始日期会让所有已认领的工期重新排。'),
           ),
           confirmArchive
@@ -3703,7 +3901,7 @@ window.__ModuleLoader__.load({
                 }, confirmArchive ? '确认归档' : '归档'),
             confirmArchive ? h('button', { className: 'dsh-wb-btn dsh-wb-btn--ghost', type: 'button', disabled: busy !== '', onClick: () => setConfirmArchive(false) }, '先不归档') : null,
             h('button', { className: 'dsh-wb-btn', type: 'button', disabled: busy !== '', onClick: onClose }, '取消'),
-            h('button', { className: 'dsh-wb-btn dsh-wb-btn--primary', type: 'button', disabled: busy !== '' || name.trim() === '', onClick: () => { void save() } }, busy === 'save' ? '保存中…' : '保存'),
+            h('button', { className: 'dsh-wb-btn dsh-wb-btn--primary', type: 'submit', disabled: busy !== '' || name.trim() === '' || dateInvalid }, busy === 'save' ? '保存中…' : '保存'),
           ),
         ),
       )
@@ -3737,7 +3935,7 @@ window.__ModuleLoader__.load({
       })
       return { sessionId, requirement: body.requirement }
     }
-
+
     function activePlatformGroups(platformGroups, platforms) {
       return [...platformGroups]
         .filter(group => group.active !== false)
@@ -3880,7 +4078,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function ProfileForm({ mode, user, platformGroups, platforms, defaultBaseDir, onSubmit, onCancel }) {
+    function ProfileForm({ mode, user, provider = 'mock', platformGroups, platforms, defaultBaseDir, onSubmit, onCancel }) {
       const groups = useMemo(() => activePlatformGroups(platformGroups ?? [], platforms ?? []), [platformGroups, platforms])
       const [step, setStep] = useState(0)
       const [role, setRole] = useState(user.activeRole || user.roles[0] || '')
@@ -3991,11 +4189,11 @@ window.__ModuleLoader__.load({
                 h('dt', null, '职能'), h('dd', null, user.roles.map(item => h(DesignChip, { key: item, tone: 'plain' }, roleLabelOf(item)))),
                 h('dt', null, '平台'), h('dd', null, selected.length === 0 ? h('span', { className: 'muted' }, '未选择') : selected.map(id => h(DesignChip, { key: id, tone: 'plain' }, (platforms ?? []).find(item => item.id === id)?.name ?? id))),
                 h('dt', null, '顶级文件夹'), h('dd', { className: 'mono', style: { fontSize: '12px' } }, folder.trim() || '未填写'),
-                h('dt', null, '认证模式'), h('dd', null, h('span', { className: 'badge badge--mock' }, auth.provider === 'mock' ? 'Mock 测试登录' : '钉钉授权登录')),
+                h('dt', null, '认证模式'), h('dd', null, h('span', { className: 'badge badge--mock' }, provider === 'mock' ? 'Mock 测试登录' : '钉钉授权登录')),
               ),
               h('div', { className: 'banner banner--mock', style: { marginTop: '16px' } },
                 h(DesignIcon, { name: 'shield' }),
-                h('span', null, auth.provider === 'mock'
+                h('span', null, provider === 'mock'
                   ? '当前为 Mock 模式，不连接钉钉；正式环境界面一致，只换登录方式。'
                   : '当前为钉钉授权登录，身份和部门来自企业通讯录。'),
               ),
@@ -4047,6 +4245,7 @@ window.__ModuleLoader__.load({
         h(ProfileForm, {
           mode: 'onboarding',
           user: auth.user,
+          provider: auth.provider,
           platformGroups: auth.platformGroups,
           platforms: auth.platforms,
           defaultBaseDir: auth.defaultBaseDir,
@@ -4058,25 +4257,51 @@ window.__ModuleLoader__.load({
     function SettingsPage({ auth, state, onReload, onToast, onOpenPlatform, onOpenAdmin }) {
       const user = state.currentUser ?? auth.user
       const groups = useMemo(() => activePlatformGroups(state.platformGroups ?? [], state.platforms ?? []), [state.platformGroups, state.platforms])
-      const [role, setRole] = useState(user.activeRole || user.roles[0] || '')
-      const [selected, setSelected] = useState(() => defaultProfilePlatformIds(user, groups))
-      const [folder, setFolder] = useState(user.onboarding?.topLevelFolder || state.baseDir || '~/DSH-Workbench')
+      const initialRole = user.activeRole || user.roles[0] || ''
+      const initialFolder = user.onboarding?.topLevelFolder || state.baseDir || '~/DSH-Workbench'
+      const initialPlatforms = useMemo(() => defaultProfilePlatformIds(user, groups), [user, groups])
+      const [role, setRole] = useState(initialRole)
+      const [selected, setSelected] = useState(() => initialPlatforms)
+      const [folder, setFolder] = useState(initialFolder)
       const [folderHint, setFolderHint] = useState(null)
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
       const [saved, setSaved] = useState(false)
+      const isDirty = role !== initialRole
+        || folder.trim() !== initialFolder.trim()
+        || [...selected].sort().join(',') !== [...initialPlatforms].sort().join(',')
       const isAdmin = (user.roles ?? []).includes('admin')
       const canConfig = (user.roles ?? []).includes('lead') || isAdmin
-      const toggle = id => setSelected(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id])
+      const toggle = id => {
+        setSaved(false)
+        setSelected(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id])
+      }
+      useEffect(() => {
+        if (!isDirty) return undefined
+        const onBeforeUnload = (event) => {
+          event.preventDefault()
+          event.returnValue = ''
+        }
+        window.addEventListener('beforeunload', onBeforeUnload)
+        return () => window.removeEventListener('beforeunload', onBeforeUnload)
+      }, [isDirty])
       useEffect(() => {
         const value = folder.trim()
         if (value === '') { setFolderHint(null); return undefined }
+        const controller = new AbortController()
         const timer = setTimeout(() => {
-          api('onboarding/precheck', { method: 'POST', body: JSON.stringify({ folder: value }) })
-            .then(hint => setFolderHint(hint))
-            .catch(() => setFolderHint(null))
+          api('onboarding/precheck', {
+            method: 'POST',
+            body: JSON.stringify({ folder: value }),
+            signal: controller.signal,
+          })
+            .then(hint => { if (!controller.signal.aborted) setFolderHint(hint) })
+            .catch(() => { if (!controller.signal.aborted) setFolderHint(null) })
         }, 400)
-        return () => clearTimeout(timer)
+        return () => {
+          clearTimeout(timer)
+          controller.abort()
+        }
       }, [folder])
       const save = async () => {
         if (busy || folder.trim() === '' || (user.roles ?? []).length === 0 || (folderHint && folderHint.valid === false)) return
@@ -4126,8 +4351,9 @@ window.__ModuleLoader__.load({
                       key: item,
                       role: 'button',
                       tabIndex: 0,
-                      onClick: () => setRole(item),
-                      onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setRole(item) } },
+                      'aria-pressed': role === item,
+                      onClick: () => { setSaved(false); setRole(item) },
+                      onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSaved(false); setRole(item) } },
                     },
                       h('div', { className: 'rt' }, h('span', { className: 'r' }), roleLabel(item)),
                       h('div', { className: 'rd' }, item === 'lead' ? '管迭代与排期，可创建需求和指定负责人'
@@ -4150,6 +4376,7 @@ window.__ModuleLoader__.load({
                           key: platform.id,
                           role: 'button',
                           tabIndex: 0,
+                          'aria-pressed': selected.includes(platform.id),
                           onClick: () => toggle(platform.id),
                           onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle(platform.id) } },
                         }, h('span', { className: 'box' }), platform.name))),
@@ -4304,7 +4531,7 @@ window.__ModuleLoader__.load({
             h('button', {
               className: 'dsh-wb-btn dsh-wb-btn--sm dsh-wb-btn--ghost',
               type: 'button',
-              disabled: busy || first || typeof onMove !== 'function',
+              disabled: busy || platform.active === false || first || typeof onMove !== 'function',
               title: '上移',
               'aria-label': `上移 ${platform.name}`,
               onClick: () => onMove?.(platform, -1),
@@ -4312,7 +4539,7 @@ window.__ModuleLoader__.load({
             h('button', {
               className: 'dsh-wb-btn dsh-wb-btn--sm dsh-wb-btn--ghost',
               type: 'button',
-              disabled: busy || last || typeof onMove !== 'function',
+              disabled: busy || platform.active === false || last || typeof onMove !== 'function',
               title: '下移',
               'aria-label': `下移 ${platform.name}`,
               onClick: () => onMove?.(platform, 1),
@@ -4364,10 +4591,11 @@ window.__ModuleLoader__.load({
       const [platformName, setPlatformName] = useState('')
       const [platformShort, setPlatformShort] = useState('')
       const [platformGroupId, setPlatformGroupId] = useState('')
+      const [confirmArchiveTarget, setConfirmArchiveTarget] = useState(null)
       const groups = state.platformGroups ?? []
       const platforms = state.platforms ?? []
       const activeGroups = useMemo(() => groups.filter(group => group.active !== false), [groups])
-      const modal = useModalBehavior(onClose)
+      const modal = useModalBehavior(onClose, busy === '')
 
       useEffect(() => {
         if (platformGroupId === '' && activeGroups.length > 0) setPlatformGroupId(activeGroups[0].id)
@@ -4459,7 +4687,14 @@ window.__ModuleLoader__.load({
                     group,
                     busy: busy !== '',
                     onSave: (item, body) => act('group-save', `platform-groups/${encodeURIComponent(item.id)}`, body),
-                    onArchive: (item, restore) => act('group-archive', `platform-groups/${encodeURIComponent(item.id)}/${restore ? 'restore' : 'archive'}`, {}),
+                    onArchive: (item, restore) => {
+                      if (restore) {
+                        setConfirmArchiveTarget(null)
+                        void act('group-archive', `platform-groups/${encodeURIComponent(item.id)}/restore`, {})
+                      } else {
+                        setConfirmArchiveTarget({ kind: 'group', item })
+                      }
+                    },
                   })),
             ),
           ),
@@ -4500,20 +4735,60 @@ window.__ModuleLoader__.load({
             h('div', { className: 'dsh-wb-platform-list' },
               platforms.length === 0
                 ? h('div', { className: 'dsh-wb-note' }, '还没有平台。')
-                : platforms.map((platform, index) => h(PlatformRow, {
-                    key: platform.id,
-                    platform,
-                    groups,
-                    users: state.users ?? [],
-                    busy: busy !== '',
-                    first: index === 0,
-                    last: index === platforms.length - 1,
-                    onMove: (item, delta) => { void movePlatform(item, delta) },
-                    onSave: (item, body) => act('platform-save', `platforms/${encodeURIComponent(item.id)}`, body),
-                    onArchive: (item, restore) => act('platform-archive', `platforms/${encodeURIComponent(item.id)}/${restore ? 'restore' : 'archive'}`, {}),
-                  })),
+                : [...groups, { id: '__other__', name: '其他分组' }]
+                    .map((group) => {
+                      const groupItems = group.id === '__other__'
+                        ? platforms.filter(p => !groups.some(g => g.id === p.groupId))
+                        : platforms.filter(p => p.groupId === group.id)
+                      if (groupItems.length === 0) return null
+                      const activeSiblings = groupItems
+                        .filter(item => item.active !== false)
+                        .sort((a, b) => Number(a.order) - Number(b.order))
+                      const sortedItems = [...groupItems].sort((a, b) => Number(a.order) - Number(b.order))
+                      return h('div', { key: group.id, style: { display: 'grid', gap: '6px' } },
+                        h('div', { className: 'dsh-wb-note' }, group.name),
+                        sortedItems.map((platform) => {
+                          const activeIdx = activeSiblings.findIndex(item => item.id === platform.id)
+                          return h(PlatformRow, {
+                            key: platform.id,
+                            platform,
+                            groups,
+                            users: state.users ?? [],
+                            busy: busy !== '',
+                            first: activeIdx <= 0,
+                            last: activeIdx < 0 || activeIdx === activeSiblings.length - 1,
+                            onMove: (item, delta) => { void movePlatform(item, delta) },
+                            onSave: (item, body) => act('platform-save', `platforms/${encodeURIComponent(item.id)}`, body),
+                            onArchive: (item, restore) => {
+                              if (restore) {
+                                setConfirmArchiveTarget(null)
+                                void act('platform-archive', `platforms/${encodeURIComponent(item.id)}/restore`, {})
+                              } else {
+                                setConfirmArchiveTarget({ kind: 'platform', item })
+                              }
+                            },
+                          })
+                        }),
+                      )
+                    }),
             ),
           ),
+          confirmArchiveTarget !== null
+            ? h(ConfirmDialog, {
+                title: `确认归档${confirmArchiveTarget.kind === 'group' ? '平台组' : '平台'}`,
+                confirmLabel: '确认归档',
+                busy: busy !== '',
+                onClose: () => setConfirmArchiveTarget(null),
+                onConfirm: () => {
+                  const target = confirmArchiveTarget
+                  setConfirmArchiveTarget(null)
+                  const endpoint = target.kind === 'group'
+                    ? `platform-groups/${encodeURIComponent(target.item.id)}/archive`
+                    : `platforms/${encodeURIComponent(target.item.id)}/archive`
+                  void act(`${target.kind}-archive`, endpoint, {})
+                },
+              }, `归档「${confirmArchiveTarget.item.name}」后，新需求将不再可选它，历史需求保留。`)
+            : null,
           h('div', { className: 'dsh-wb-dialog-actions' },
             h('button', { className: 'dsh-wb-btn', type: 'button', onClick: onClose }, '关闭'),
           ),
@@ -4532,14 +4807,20 @@ window.__ModuleLoader__.load({
     }
 
     function DesignRolePacks({ value, onChange, disabled }) {
+      const toggleRole = (role) => {
+        if (disabled) return
+        onChange(value.includes(role) ? value.filter(item => item !== role) : [...value, role])
+      }
       return h('div', { className: 'row gap-2 wrap' },
         ['lead', 'product', 'design', 'dev', 'qa', 'admin'].map(role => h('div', {
           className: `ptog${value.includes(role) ? ' on' : ''}`,
           key: role,
           role: 'button',
           tabIndex: disabled ? -1 : 0,
+          'aria-pressed': value.includes(role),
           style: disabled ? { opacity: .6, pointerEvents: 'none' } : undefined,
-          onClick: () => onChange(value.includes(role) ? value.filter(item => item !== role) : [...value, role]),
+          onClick: () => toggleRole(role),
+          onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggleRole(role) } },
         }, h('span', { className: 'box' }), roleLabel(role))),
       )
     }
@@ -4558,6 +4839,7 @@ window.__ModuleLoader__.load({
       const [form, setForm] = useState({ name: '', description: '', summary: '', content: '', rolePacks: ['product'], scope: canPlan ? 'global' : 'personal' })
       const [edit, setEdit] = useState({ description: '', rolePacks: [] })
       const [reviewForm, setReviewForm] = useState(null)
+      const [confirmArchiveSkill, setConfirmArchiveSkill] = useState(false)
 
       const load = useCallback(async () => {
         try {
@@ -4578,6 +4860,7 @@ window.__ModuleLoader__.load({
       const selected = skills.find(skill => skill.id === selectedId) ?? null
       useEffect(() => {
         setReviewForm(null)
+        setConfirmArchiveSkill(false)
         if (selected === null) return
         setEdit({ description: selected.description, rolePacks: [...(selected.rolePacks ?? [])] })
       }, [selected?.id]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -4592,6 +4875,13 @@ window.__ModuleLoader__.load({
           return (skill.rolePacks ?? []).includes(filter)
         })
       }, [skills, filter, query])
+
+      useEffect(() => {
+        if (visible.length === 0) return
+        if (selectedId === null || !visible.some(skill => skill.id === selectedId)) {
+          setSelectedId(visible[0].id)
+        }
+      }, [visible, selectedId])
 
       const act = useCallback(async (label, path, body, success) => {
         setBusy(label)
@@ -4663,6 +4953,11 @@ window.__ModuleLoader__.load({
       const toggleArchive = async () => {
         if (selected === null || busy !== '') return
         const archived = selected.status === 'archived'
+        if (!archived && !confirmArchiveSkill) {
+          setConfirmArchiveSkill(true)
+          return
+        }
+        setConfirmArchiveSkill(false)
         const nextStatus = archived ? (selected.scope === 'global' || canPlan ? 'active' : 'pending_review') : 'archived'
         const ok = await act('archive', `skills/${encodeURIComponent(selected.id)}`, { status: nextStatus }, archived ? '技能已恢复' : '技能已归档')
         if (ok) await onReload()
@@ -4679,6 +4974,8 @@ window.__ModuleLoader__.load({
         design: skills.filter(skill => (skill.rolePacks ?? []).includes('design')).length,
         dev: skills.filter(skill => (skill.rolePacks ?? []).includes('dev')).length,
         qa: skills.filter(skill => (skill.rolePacks ?? []).includes('qa')).length,
+        pending: skills.filter(skill => skill.status === 'pending_review').length,
+        archived: skills.filter(skill => skill.status === 'archived').length,
       }
       const detail = mode === 'create'
         ? h('div', { className: 'detail' },
@@ -4697,8 +4994,8 @@ window.__ModuleLoader__.load({
               canPlan ? h('div', { className: 'field' },
                 h('div', { className: 'label' }, '发布范围'),
                 h('div', { className: 'row gap-2 wrap' },
-                  h('div', { className: `ptog${form.scope === 'global' ? ' on' : ''}`, role: 'button', tabIndex: 0, onClick: () => setForm(current => ({ ...current, scope: 'global' })) }, h('span', { className: 'box' }), '团队技能 · 直接发布'),
-                  h('div', { className: `ptog${form.scope === 'personal' ? ' on' : ''}`, role: 'button', tabIndex: 0, onClick: () => setForm(current => ({ ...current, scope: 'personal' })) }, h('span', { className: 'box' }), '个人技能 · 待审核'),
+                  h('div', { className: `ptog${form.scope === 'global' ? ' on' : ''}`, role: 'button', tabIndex: 0, 'aria-pressed': form.scope === 'global', onClick: () => setForm(current => ({ ...current, scope: 'global' })), onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setForm(current => ({ ...current, scope: 'global' })) } } }, h('span', { className: 'box' }), '团队技能 · 直接发布'),
+                  h('div', { className: `ptog${form.scope === 'personal' ? ' on' : ''}`, role: 'button', tabIndex: 0, 'aria-pressed': form.scope === 'personal', onClick: () => setForm(current => ({ ...current, scope: 'personal' })), onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setForm(current => ({ ...current, scope: 'personal' })) } } }, h('span', { className: 'box' }), '个人技能 · 待审核'),
                 ),
               ) : null,
               h('div', { className: 'field' }, h('div', { className: 'label' }, '技能正文', h('span', { className: 'req' }, '*')), h('textarea', { className: 'textarea', style: { minHeight: '220px' }, value: form.content, placeholder: '支持 Markdown', onChange: event => setForm(current => ({ ...current, content: event.target.value })) })),
@@ -4741,9 +5038,9 @@ window.__ModuleLoader__.load({
                   ),
                   h('div', { className: 'col gap-2', style: { alignItems: 'flex-end' } },
                     h(DesignChip, { tone: statusTone(selected.status), glyph: statusGlyph(selected.status) }, SKILL_STATUS_LABELS[selected.status] ?? selected.status),
-                    canEditSelected ? h('div', { className: 'row gap-3', title: selected.status === 'archived' ? '恢复技能' : '归档技能' },
-                      h('span', { className: 'tiny muted' }, selected.status === 'archived' ? '已归档' : '启用'),
-                      h('span', { className: `switch${selected.status === 'archived' ? '' : ' on'}`, role: 'button', tabIndex: 0, onClick: () => { void toggleArchive() }, onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); void toggleArchive() } } }),
+                    canEditSelected ? h('div', { className: 'row gap-3', title: selected.status === 'archived' ? '恢复技能' : confirmArchiveSkill ? '再次点击确认归档' : '归档技能' },
+                      h('span', { className: 'tiny muted' }, selected.status === 'archived' ? '已归档' : confirmArchiveSkill ? '确认归档？' : '启用'),
+                      h('span', { className: `switch${selected.status === 'archived' ? '' : ' on'}`, role: 'switch', 'aria-checked': selected.status !== 'archived', tabIndex: 0, onClick: () => { void toggleArchive() }, onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); void toggleArchive() } } }),
                     ) : null,
                   ),
                 ),
@@ -4754,7 +5051,7 @@ window.__ModuleLoader__.load({
                     h('dl', { className: 'kv' },
                       h('dt', null, '适用角色'), h('dd', null, (selected.rolePacks ?? []).length === 0 ? '通用' : (selected.rolePacks ?? []).map(role => h(DesignChip, { key: role, tone: 'plain' }, roleLabel(role)))),
                       h('dt', null, '发布范围'), h('dd', null, SKILL_SCOPE_LABELS[selected.scope] ?? selected.scope),
-                      h('dt', null, '最新版本'), h('dd', null, latest === undefined ? '还没有版本' : `v${latest.version} · ${relativeTime(latest.at)}`),
+                      h('dt', null, '最新版本'), h('dd', null, latest == null ? '还没有版本' : `v${latest.version} · ${relativeTime(latest.at)}`),
                     ),
                   ),
                   h('div', { className: 'detail-sec' },
@@ -4830,7 +5127,7 @@ window.__ModuleLoader__.load({
         error !== '' ? h('div', { className: 'banner banner--mock', style: { marginBottom: '14px' } }, h(DesignIcon, { name: 'alert' }), h('span', null, error)) : null,
         h('div', { className: 'toolbar' },
           h('div', { className: 'seg' },
-            [['all', `全部 ${filteredCounts.all}`], ['product', `产品 ${filteredCounts.product}`], ['design', `设计 ${filteredCounts.design}`], ['dev', `开发 ${filteredCounts.dev}`], ['qa', `测试 ${filteredCounts.qa}`]].map(([key, label]) =>
+            [['all', `全部 ${filteredCounts.all}`], ['product', `产品 ${filteredCounts.product}`], ['design', `设计 ${filteredCounts.design}`], ['dev', `开发 ${filteredCounts.dev}`], ['qa', `测试 ${filteredCounts.qa}`], ['pending', `待审核 ${filteredCounts.pending}`], ['archived', `已归档 ${filteredCounts.archived}`]].map(([key, label]) =>
               h('button', { key, type: 'button', className: filter === key ? 'active' : '', onClick: () => setFilter(key) }, label)),
           ),
           h('div', { className: 'spacer' }),
@@ -4843,7 +5140,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'skill-layout' },
           h('div', { className: 'skill-list' },
             loading
-              ? h('div', { className: 'empty-page', style: { padding: '30px 16px' } }, h(DesignIcon, { name: 'refresh', size: 22 }), h('b', null, '正在读取技能'))
+              ? h('div', { className: 'empty-page', style: { padding: '30px 16px' } }, h(DesignIcon, { name: 'refresh', size: 22, className: 'ic is-spinning' }), h('b', null, '正在读取技能'))
               : visible.length === 0
                 ? h('div', { className: 'empty-page', style: { padding: '30px 16px' } }, h(DesignIcon, { name: 'skills', size: 22 }), h('b', null, '没有匹配技能'), h('span', null, '换个筛选或搜索词。'))
                 : visible.map(skill => {
@@ -4874,10 +5171,41 @@ window.__ModuleLoader__.load({
         ),
       )
     }
-
+
+    class ErrorBoundary extends react.Component {
+      constructor(props) {
+        super(props)
+        this.state = { error: null }
+      }
+      static getDerivedStateFromError(error) {
+        return { error }
+      }
+      componentDidCatch(error, info) {
+        console.error(`[dsh-workbench] ${this.props.label || '视图'} 渲染异常`, error, info)
+      }
+      render() {
+        if (this.state.error !== null) {
+          return h('div', { className: 'dsh-wb-design', style: { padding: '24px' } },
+            h('div', { className: 'dsh-wb-dialog', style: { maxWidth: '460px', margin: '0 auto' } },
+              h('h2', null, `${this.props.label || '页面'}加载出错`),
+              h('p', { className: 'dsh-wb-note' }, this.state.error?.message || '发生未知渲染错误'),
+              h('div', { className: 'dsh-wb-dialog-actions' },
+                h('button', {
+                  className: 'dsh-wb-btn dsh-wb-btn--primary',
+                  type: 'button',
+                  onClick: () => this.setState({ error: null }),
+                }, '重试'),
+              ),
+            ),
+          )
+        }
+        return this.props.children
+      }
+    }
+
     function MainPage({ ctx }) {
       const kit = react.useContext(SlotKit)
-      return h(WorkbenchGate, { ctx, kit })
+      return h(ErrorBoundary, { label: '工作台' }, h(WorkbenchGate, { ctx, kit }))
     }
 
     // 「一个需求 × 一个人 = 一个会话」：优先取本人名下、与当前角色匹配的会话，
@@ -5150,7 +5478,9 @@ window.__ModuleLoader__.load({
       const [auditLoading, setAuditLoading] = useState(false)
       const [syncResult, setSyncResult] = useState(null)
       const [pendingToggle, setPendingToggle] = useState(null)
-      const modal = useModalBehavior(onClose)
+      const [usersLimit, setUsersLimit] = useState(50)
+      const [auditLimit, setAuditLimit] = useState(30)
+      const modal = useModalBehavior(onClose, busy === '')
       const users = state.users ?? []
       const platformName = (id) => state.platforms.find(item => item.id === id)?.name ?? id
       const rolesOf = (user) => roleDrafts[user.id] ?? (Array.isArray(user.roles) ? user.roles : [])
@@ -5225,18 +5555,20 @@ window.__ModuleLoader__.load({
             ),
             h('button', { className: 'dsh-wb-rqbar-toggle', type: 'button', onClick: onClose, title: '关闭', 'aria-label': '关闭' }, '×'),
           ),
-          h('div', { className: 'dsh-wb-admin-tabs' },
+          h('div', { className: 'dsh-wb-admin-tabs', role: 'tablist' },
             [['users', '用户与角色'], ['dingtalk', '钉钉同步'], ['integrations', '集成状态'], ['audit', '审计事件']].map(([id, label]) =>
               h('button', {
                 key: id,
                 type: 'button',
+                role: 'tab',
+                'aria-selected': tab === id,
                 className: `dsh-wb-btn dsh-wb-btn--sm${tab === id ? ' dsh-wb-btn--primary' : ''}`,
                 onClick: () => setTab(id),
               }, label)),
           ),
           tab === 'users'
             ? h('div', { className: 'dsh-wb-admin-list' },
-                users.map(user => h('div', { className: 'dsh-wb-admin-row', key: user.id },
+                users.slice(0, usersLimit).map(user => h('div', { className: 'dsh-wb-admin-row', key: user.id },
                   h('div', { className: 'dsh-wb-admin-row-main' },
                     h('b', null, user.name, h('span', { className: 'dsh-wb-platform-short' }, user.id)),
                     h('span', { className: 'dsh-wb-platform-row-meta' },
@@ -5293,6 +5625,13 @@ window.__ModuleLoader__.load({
                         }, user.active === false ? '启用' : '停用'),
                       ),
                 )),
+                users.length > usersLimit
+                  ? h('button', {
+                      className: 'dsh-wb-btn dsh-wb-btn--sm',
+                      type: 'button',
+                      onClick: () => setUsersLimit(n => n + 50),
+                    }, `加载更多（已显示 ${usersLimit}/${users.length}）`)
+                  : null,
               )
             : null,
           tab === 'dingtalk'
@@ -5332,12 +5671,19 @@ window.__ModuleLoader__.load({
                   : audit.length === 0
                     ? h('div', { className: 'dsh-wb-note' }, '还没有审计事件。')
                     : h('div', { className: 'dsh-wb-admin-audit' },
-                      audit.map(event => h('div', { className: 'dsh-wb-admin-audit-row', key: event.id },
+                      audit.slice(0, auditLimit).map(event => h('div', { className: 'dsh-wb-admin-audit-row', key: event.id },
                         h('span', { className: 'dsh-wb-admin-audit-time' }, relativeTime(event.at)),
                         h('b', null, auditActionLabel(event.type)),
                         h('span', null, event.actorId ?? '系统'),
                         h('span', { className: 'dsh-wb-admin-audit-payload', title: event.type }, auditPayloadText(event.payload)),
                       )),
+                      audit.length > auditLimit
+                        ? h('button', {
+                            className: 'dsh-wb-btn dsh-wb-btn--sm',
+                            type: 'button',
+                            onClick: () => setAuditLimit(n => n + 30),
+                          }, `加载更多（已显示 ${auditLimit}/${audit.length}）`)
+                        : null,
                     ),
               )
             : null,
@@ -5351,7 +5697,7 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------------
     // Workbench pages: iterations -> iteration detail -> requirement
     // ---------------------------------------------------------------------
-
+
     function iterationRequirements(state, iterationId) {
       return (state?.requirements ?? []).filter(item => item.iterationId === iterationId)
     }
@@ -5376,6 +5722,17 @@ window.__ModuleLoader__.load({
         case 'published': return 0.2
         default: return 0
       }
+    }
+
+    // 同一个人已有任一角色 / 开发端认领记录后，不再展示新的认领入口。
+    // 这里同时作为需求页的统一资格门禁，避免只过滤当前端后仍出现加号卡片。
+    function canClaimRequirementRole(requirement, user) {
+      if (!user || (requirement.versions ?? []).length === 0) return false
+      if (['creating', 'create_failed', 'draft', 'frozen', 'released', 'done', 'cancelled'].includes(requirement.status)) return false
+      const userId = user.id
+      return !(requirement.designerId === userId
+        || requirement.testerId === userId
+        || (requirement.devTasks ?? []).some(task => task.assigneeId === userId))
     }
 
     function requirementsProgress(requirements) {
@@ -5554,7 +5911,7 @@ window.__ModuleLoader__.load({
                     const inScope = requirements.filter(item => item.inScope !== false).length
                     return h('tr', {
                       key: iteration.id,
-                      className: index === 0 ? 'active' : '',
+                      className: iteration.id === state.iteration?.id ? 'active' : '',
                       onClick: () => onOpen(iteration.id),
                     },
                       h('td', { className: 'td-code' }, iteration.code),
@@ -5562,7 +5919,7 @@ window.__ModuleLoader__.load({
                         h('a', {
                           className: 'rk',
                           href: '#',
-                          onClick: event => { event.preventDefault(); onOpen(iteration.id) },
+                          onClick: event => { event.preventDefault(); event.stopPropagation(); onOpen(iteration.id) },
                         }, iteration.name),
                       ),
                       h('td', null, h(DesignChip, { tone: phaseChipTone(phase), glyph: phase === '已封板' ? '✓' : phase === '规划中' ? '○' : '◐' }, phase)),
@@ -5879,7 +6236,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'head-meta' },
               h('span', { className: 'it' }, '负责人 ', h('span', { className: 'assignee' },
                 h(Avatar, { name: owner?.name ?? iteration.ownerId }), h('b', null, owner?.name ?? iteration.ownerId))),
-              h('span', { className: 'it' }, h(DesignIcon, { name: 'lock', size: 13 }), `范围锁定 · ${inScope.length} 需求`),
+              h('span', { className: 'it' }, h(DesignIcon, { name: iteration.status === 'planning' ? 'clock' : 'lock', size: 13 }), `${iteration.status === 'planning' ? '规划中' : '范围锁定'} · ${inScope.length} 需求`),
               h('span', { className: 'it' }, h(DesignIcon, { name: 'calendar', size: 13 }), `${iteration.startDate || '待定'} → ${iteration.endDate || '待定'}`),
             ),
           ),
@@ -5902,26 +6259,33 @@ window.__ModuleLoader__.load({
                     h('span', null, '设计、开发、测试认领并填了工期后，这里会自动排出行；同一个人串行、不同人并行。'))
                 : h('div', { className: 'timeline' },
                     schedule.rows.map(row => {
-                      // 行背景带：本行已排期 claim 的最早开始 → 最晚结束。
-                      const dated = row.claims.filter(claim => claim.start !== null && claim.end !== null)
+                      // 行背景带：本行已排期 claim 的最早开始 → 最晚结束；有日期的任务按不重叠区间分轨。
+                      const dated = row.claims
+                        .filter(claim => claim.start !== null && claim.end !== null)
+                        .slice()
+                        .sort((a, b) => a.start.getTime() - b.start.getTime())
+                      const laneEnds = []
+                      const placed = dated.map((claim) => {
+                        let lane = laneEnds.findIndex(endMs => endMs < claim.start.getTime())
+                        if (lane < 0) {
+                          lane = laneEnds.length
+                          laneEnds.push(claim.end.getTime())
+                        } else {
+                          laneEnds[lane] = claim.end.getTime()
+                        }
+                        return { claim, lane }
+                      })
                       const bandLeft = dated.length === 0 ? null : schedulePct(scheduleWin, new Date(Math.min(...dated.map(claim => claim.start.getTime()))), false)
                       const bandRight = dated.length === 0 ? null : schedulePct(scheduleWin, new Date(Math.max(...dated.map(claim => claim.end.getTime()))), true)
                       const tbd = row.claims.filter(claim => claim.start === null)
+                      const trackHeight = Math.max(1, laneEnds.length) * 26
                       return h('div', { className: 'tl-row', key: row.key },
                         h('div', { className: 'tl-name' }, row.label),
-                        h('div', { className: 'tl-track' },
+                        h('div', { className: 'tl-track', style: { minHeight: `${trackHeight}px` } },
                           bandLeft !== null && bandRight !== null && bandRight > bandLeft
                             ? h('span', { className: 'tl-band', style: { left: `${bandLeft}%`, width: `${bandRight - bandLeft}%` } })
                             : null,
-                          row.claims.map(claim => {
-                            if (claim.start === null || claim.end === null) {
-                              return h('span', {
-                                className: 'tl-bar is-tbd',
-                                key: claim.key,
-                                title: `${claim.requirement.code} · ${claim.name} · 工期待定`,
-                                style: { left: '0%', width: '100%' },
-                              })
-                            }
+                          placed.map(({ claim, lane }) => {
                             const left = schedulePct(scheduleWin, claim.start, false)
                             const right = schedulePct(scheduleWin, claim.end, true)
                             const width = Math.max(1.2, (right ?? 0) - (left ?? 0))
@@ -5932,7 +6296,7 @@ window.__ModuleLoader__.load({
                               className: `tl-bar is-${claim.tone}`,
                               key: claim.key,
                               title,
-                              style: { left: `${left ?? 0}%`, width: `${width}%` },
+                              style: { left: `${left ?? 0}%`, width: `${width}%`, top: `${4 + lane * 24}px`, height: '20px' },
                             }, width >= 12 ? `${claim.requirement.code} ${claim.name}` : '')
                           }),
                         ),
@@ -6031,10 +6395,29 @@ window.__ModuleLoader__.load({
     }
 
     // 需求页的小缩略图：用真实页面 iframe 按卡片宽度等比缩小，不再画线框占位。
+    function previewBaseUrl(value) {
+      return String(value ?? '').replace(/([?&])ticket=[^&]*(&|$)/, (_, p, s) => (s === '&' ? p : ''))
+    }
+
     function DesignThumbFrame({ src, title }) {
       const box = useRef(null)
       const [scale, setScale] = useState(0.075)
+      const [activeSrc, setActiveSrc] = useState(src)
       const [loaded, setLoaded] = useState(false)
+      useEffect(() => {
+        if (src === '') {
+          setActiveSrc('')
+          setLoaded(false)
+          return
+        }
+        // 基础 URL（artifact/path）变化时立即切换并重置 loaded；仅 90s 续票导致 ticket 变化且已加载时不重载。
+        if (previewBaseUrl(src) !== previewBaseUrl(activeSrc)) {
+          setActiveSrc(src)
+          setLoaded(false)
+        } else if (!loaded && src !== activeSrc) {
+          setActiveSrc(src)
+        }
+      }, [src, loaded, activeSrc])
       useEffect(() => {
         const node = box.current
         if (node === null) return undefined
@@ -6051,17 +6434,23 @@ window.__ModuleLoader__.load({
         observer.observe(node)
         return () => observer.disconnect()
       }, [])
-      if (src === '') {
+      if (activeSrc === '') {
         return h('div', { className: 'wf' }, h('i'), h('i'), h('i'))
       }
       return h('div', { className: 'dsh-wb-shot-frame', ref: box },
         loaded ? null : h('div', { className: 'dsh-wb-thumb-skel', 'aria-hidden': 'true' }),
         h('iframe', {
-          src,
+          src: activeSrc,
           title,
           loading: 'lazy',
           onLoad: () => setLoaded(true),
-          sandbox: 'allow-scripts allow-forms allow-modals',
+          onError: () => {
+            if (src !== '' && src !== activeSrc) {
+              setActiveSrc(src)
+              setLoaded(false)
+            }
+          },
+          sandbox: 'allow-scripts',
           referrerPolicy: 'no-referrer',
           style: { width: '1440px', height: '1000px', transform: `scale(${scale})` },
         }),
@@ -6084,7 +6473,7 @@ window.__ModuleLoader__.load({
               : h('iframe', {
                   src: shot.src,
                   title: shot.name,
-                  sandbox: 'allow-scripts allow-forms allow-modals',
+                  sandbox: 'allow-scripts',
                   referrerPolicy: 'no-referrer',
                 }),
           ),
@@ -6135,9 +6524,13 @@ window.__ModuleLoader__.load({
         else plan.endDate = endDate
         onSubmit(plan)
       }
-      const canSubmit = daysValid && (days.trim() !== '' || endDate.trim() !== '' || existingDays != null)
+      const canSubmit = daysValid && (target.mode === 'claim' || days.trim() !== '' || endDate.trim() !== '' || existingDays != null)
       return h('div', { className: 'dsh-wb-overlay', ...modal.overlayProps },
-        h('div', { className: 'dsh-wb-dialog', ...modal.dialogProps },
+        h('form', {
+          className: 'dsh-wb-dialog',
+          ...modal.dialogProps,
+          onSubmit: (event) => { event.preventDefault(); submit() },
+        },
           h('h2', { id: modal.titleId }, title),
           h('p', { className: 'tiny muted', style: { marginTop: 0 } },
             target.kind === 'dev' ? `开发 · ${platformName(state.platforms, target.platformId)}` : target.kind === 'design' ? '设计' : '测试',
@@ -6173,7 +6566,7 @@ window.__ModuleLoader__.load({
               : '人天优先：改结束日期会按起始日反推人天；同一人手上的需求按认领顺序串行排。'),
           h('div', { className: 'dsh-wb-dialog-actions' },
             h('button', { className: 'dsh-wb-btn', type: 'button', disabled: busy, onClick: onClose }, '取消'),
-            h('button', { className: 'dsh-wb-btn dsh-wb-btn--primary', type: 'button', disabled: busy || !canSubmit, onClick: submit },
+            h('button', { className: 'dsh-wb-btn dsh-wb-btn--primary', type: 'submit', disabled: busy || !canSubmit },
               busy ? '保存中…' : target.mode === 'claim' ? '认领' : '保存工期'),
           ),
         ),
@@ -6188,9 +6581,14 @@ window.__ModuleLoader__.load({
       const [planTarget, setPlanTarget] = useState(null)
       const [planBusy, setPlanBusy] = useState(false)
       const [planError, setPlanError] = useState('')
+      // 认领卡片只有一个加号；点开列出当前身份能接的位置，选完再填工期。
+      // 不用 document 级监听收起：DSH 的 slot 沙箱里没有 addEventListener，改用透明挡板。
+      const [claimMenuOpen, setClaimMenuOpen] = useState(false)
       const [resetDesignOpen, setResetDesignOpen] = useState(false)
       const [resetDesignBusy, setResetDesignBusy] = useState(false)
       const [resetDesignError, setResetDesignError] = useState('')
+      const [showAllDesign, setShowAllDesign] = useState(false)
+      const [showAllPrototype, setShowAllPrototype] = useState(false)
       const iteration = (state.iterations ?? []).find(item => item.id === requirement.iterationId)
       const artifacts = Array.isArray(requirement.artifacts) ? requirement.artifacts : []
       const designArtifacts = artifacts.filter(artifact => artifact.kind === 'design')
@@ -6394,8 +6792,8 @@ window.__ModuleLoader__.load({
       const selectedDesignVersion = designVersion === null
         ? null
         : designVersionList.find(item => item.version === designVersion) ?? null
-      // 选历史设计版本时只读：缩略图换成那一版的交付附件，本机 design/ 不动。
-      const displayedDesignItems = (selectedDesignVersion === null ? designItems : selectedDesignVersion.items).slice(0, 3)
+      const allDesignItems = selectedDesignVersion === null ? designItems : selectedDesignVersion.items
+      const displayedDesignItems = showAllDesign ? allDesignItems : allDesignItems.slice(0, 3)
       const selectedPrototypeVersion = prototypeVersion === null
         ? null
         : prototypeVersions.find(item => item.version === prototypeVersion) ?? null
@@ -6527,7 +6925,10 @@ window.__ModuleLoader__.load({
         }).then(body => {
           if (typeof body?.path !== 'string' || body.path === '') return
           canvasOpener({ path: body.path, name: typeof body.name === 'string' && body.name !== '' ? body.name : item.name })
-        }).catch(reason => console.warn('[dsh-workbench] 版本快照生成失败', reason))
+        }).catch((reason) => {
+          console.warn('[dsh-workbench] 版本快照生成失败', reason)
+          publishCommandToast({ kind: 'error', text: `版本快照生成失败：${reason instanceof Error ? reason.message : String(reason)}` })
+        })
       }
       // 卡片底部的版本行：原型按提交定格、设计按交付定格，都能展开看版本号和定格时间。
       // 点一行切缩略图（历史版本只读），「打开」直接看那一版的第一屏。
@@ -6693,9 +7094,9 @@ window.__ModuleLoader__.load({
       const myActiveRole = me.activeRole || myRoles[0] || ''
       const myPlatformIds = [...(me.platforms ?? []), ...(me.activePlatformIds ?? [])]
       const canPlan = myRoles.includes('lead') || myRoles.includes('admin')
+      // 已经认领过任意一块（设计 / 某个端 / 测试）的人，不再显示认领卡片。
       // 草稿还没发布、以及已冻结/上线/完成的，不再接受新认领（和服务端 check_claimable 同口径）。
-      const claimable = published
-        && !['creating', 'create_failed', 'draft', 'frozen', 'released', 'done', 'cancelled'].includes(requirement.status)
+      const claimable = canClaimRequirementRole(requirement, me)
         && typeof onJoinRequirement === 'function'
       const claimDesignOpen = claimable && (canPlan || (myActiveRole === 'design' && myRoles.includes('design')))
         && !requirement.designerId
@@ -6712,6 +7113,15 @@ window.__ModuleLoader__.load({
         : []
       const claimTestOpen = claimable && (canPlan || (myActiveRole === 'qa' && myRoles.includes('qa')))
         && !requirement.testerId
+      const hasClaimOptions = claimDesignOpen || claimPlatforms.length > 0 || claimTestOpen
+      // 认领菜单只负责选「接哪个位置」，工期在选中后的弹层里填。
+      const claimOption = (key, icon, label, onClick) => h('button', {
+        className: 'ce-menu-item',
+        type: 'button',
+        role: 'menuitem',
+        key,
+        onClick,
+      }, h(DesignIcon, { name: icon, size: 13 }), h('span', null, label))
       const openPlan = target => {
         setPlanTarget(target)
         setPlanError('')
@@ -6875,19 +7285,29 @@ window.__ModuleLoader__.load({
             body: [
               prototypeScreens === 0
                 ? h('div', { className: 'narep', style: { margin: 0 } }, h(DesignIcon, { name: 'workbench' }), prototypeVersion === null ? '原型还没开始；需求文档确认后，让 AI 出第一版。' : '这个版本没有原型文件。')
-                : h('div', { className: 'shot3' },
-                    displayedPrototypeItems.slice(0, 3).map(item => shotTile({
-                      key: item.key,
-                      name: item.name,
-                      src: item.src,
-                      kind: item.kind,
-                      note: item.note,
-                      // 原型「打开」一律进画布：本机有文件开本机的，只有附件就先落快照。
-                      onActivate: typeof onOpenPrototype === 'function'
-                        ? () => openCanvasItem(item, onOpenPrototype)
-                        : undefined,
-                    })),
-                  ),
+                : [
+                    h('div', { className: 'shot3', key: 'proto-grid' },
+                      (showAllPrototype ? displayedPrototypeItems : displayedPrototypeItems.slice(0, 3)).map(item => shotTile({
+                        key: item.key,
+                        name: item.name,
+                        src: item.src,
+                        kind: item.kind,
+                        note: item.note,
+                        // 原型「打开」一律进画布：本机有文件开本机的，只有附件就先落快照。
+                        onActivate: typeof onOpenPrototype === 'function'
+                          ? () => openCanvasItem(item, onOpenPrototype)
+                          : undefined,
+                      })),
+                    ),
+                    displayedPrototypeItems.length > 3
+                      ? h('button', {
+                          key: 'proto-more',
+                          type: 'button',
+                          className: 'btn btn-sm btn-text',
+                          onClick: () => setShowAllPrototype(v => !v),
+                        }, showAllPrototype ? '收起' : `共 ${displayedPrototypeItems.length} 屏 · 查看全部`)
+                      : null,
+                  ],
             ],
             corner: cornerAction('打开原型画布', () => {
               const first = prototypeItems[0] ?? null
@@ -6918,19 +7338,29 @@ window.__ModuleLoader__.load({
             body: [
               displayedDesignItems.length === 0
                 ? h('div', { className: 'narep', style: { margin: 0 } }, h(DesignIcon, { name: 'package' }), designDelivered ? '已交付，但还没有可预览文件。' : '设计还没开始，在会话里梳理页面后开始做。')
-                : h('div', { className: 'shot3' },
-                    displayedDesignItems.map(item => shotTile({
-                      key: item.key,
-                      name: item.name,
-                      src: item.src,
-                      kind: item.kind,
-                      note: item.note,
-                      // 设计稿「打开」也进设计画布：别人的稿子本机没有，先落快照。
-                      onActivate: typeof onOpenDesignCanvas === 'function'
-                        ? () => openCanvasItem(item, onOpenDesignCanvas)
-                        : undefined,
-                    })),
-                  ),
+                : [
+                    h('div', { className: 'shot3', key: 'design-grid' },
+                      displayedDesignItems.map(item => shotTile({
+                        key: item.key,
+                        name: item.name,
+                        src: item.src,
+                        kind: item.kind,
+                        note: item.note,
+                        // 设计稿「打开」也进设计画布：别人的稿子本机没有，先落快照。
+                        onActivate: typeof onOpenDesignCanvas === 'function'
+                          ? () => openCanvasItem(item, onOpenDesignCanvas)
+                          : undefined,
+                      })),
+                    ),
+                    allDesignItems.length > 3
+                      ? h('button', {
+                          key: 'design-more',
+                          type: 'button',
+                          className: 'btn btn-sm btn-text',
+                          onClick: () => setShowAllDesign(v => !v),
+                        }, showAllDesign ? '收起' : `共 ${allDesignItems.length} 屏 · 查看全部`)
+                      : null,
+                  ],
               h('div', { className: 'tiny muted' }, `工期 ${planText(requirement.designEstimateDays, requirement.designPlannedStartDate, requirement.designPlannedEndDate)}`),
               requirement.designUpdatedAt ? h('div', { className: 'tiny', style: { color: 'var(--amber)' } }, '设计晚于开发更新，需评估返工。') : null,
             ],
@@ -6961,7 +7391,10 @@ window.__ModuleLoader__.load({
                     typeof body?.path === 'string' && body.path !== ''
                       ? { path: body.path, name: '_canvas.html' }
                       : null,
-                  )).catch(() => onOpenDesignCanvas(null))
+                  )).catch((reason) => {
+                    publishCommandToast({ kind: 'error', text: `空白画布创建失败：${reason instanceof Error ? reason.message : String(reason)}` })
+                    onOpenDesignCanvas(null)
+                  })
                 }, designSession === null && designItems.length === 0 && !designDelivered)
               : null,
             versions: designVersionList.length === 0 ? null : versionRow({
@@ -7006,44 +7439,66 @@ window.__ModuleLoader__.load({
             ],
             actions: [planButton('test', undefined, requirement.testerId, 'plan-test')].filter(Boolean),
           }) : null,
-        ),
-        // 认领面板：发布后，各端在这里自己接活；填不填工期都行，之后能改。
-        published && claimable
-          ? h('div', { className: 'claim-entry' },
-              h('div', { className: 'ce-head' },
-                h(DesignIcon, { name: 'user' }),
-                h('b', null, '还没人认领的部分'),
-                h('span', { className: 'tiny muted' }, '各端自己认领，产品不预先分配'),
-              ),
-              h('div', { className: 'ce-body' },
-                claimDesignOpen
-                  ? h('button', {
-                      className: 'ce-item',
-                      type: 'button',
-                      key: 'claim-design',
-                      onClick: () => openPlan({ mode: 'claim', kind: 'design' }),
-                    }, h(DesignIcon, { name: 'package', size: 13 }), h('b', null, '认领设计'), h('span', { className: 'tiny muted' }, '填写预计工期，可留空'))
+          // 认领卡片：跟其他卡片同一张网格，永远排在最后；已经认领过的人不再显示。
+          // 只有一张加号卡：点开选可接的位置，没有可接的位置就只是虚线占位。
+          published && claimable && hasClaimOptions
+            ? h('div', { className: 'ce-wrap', key: 'claim-card' },
+                claimMenuOpen
+                  ? h('div', { className: 'ce-backdrop', onClick: () => setClaimMenuOpen(false) })
                   : null,
-                ...claimPlatforms.map(platform => h('button', {
-                  className: 'ce-item',
+                h('button', {
+                  className: `ce-blank${claimMenuOpen ? ' is-open' : ''}`,
                   type: 'button',
-                  key: `claim-dev-${platform.id}`,
-                  onClick: () => openPlan({ mode: 'claim', kind: 'dev', platformId: platform.id }),
-                }, h(DesignIcon, { name: 'branch', size: 13 }), h('b', null, `认领 ${platform.shortName ?? platform.name} 开发`), h('span', { className: 'tiny muted' }, '填写预计工期，可留空'))),
-                claimTestOpen
-                  ? h('button', {
-                      className: 'ce-item',
-                      type: 'button',
-                      key: 'claim-test',
-                      onClick: () => openPlan({ mode: 'claim', kind: 'test' }),
-                    }, h(DesignIcon, { name: 'shield', size: 13 }), h('b', null, '认领测试'), h('span', { className: 'tiny muted' }, '不用等开发完成'))
+                  title: '认领还没人接的部分',
+                  'aria-haspopup': 'menu',
+                  'aria-expanded': claimMenuOpen,
+                  onClick: () => setClaimMenuOpen(value => !value),
+                  onKeyDown: (event) => {
+                    if (event.key === 'Escape' && claimMenuOpen) {
+                      event.preventDefault()
+                      setClaimMenuOpen(false)
+                    }
+                  },
+                }, h(DesignIcon, { name: 'plus', size: 18 }), h('span', null, '认领任务')),
+                claimMenuOpen
+                  ? h('div', {
+                      className: 'ce-menu',
+                      role: 'menu',
+                      'aria-label': '认领还没人接的部分',
+                      onKeyDown: (event) => {
+                        if (event.key === 'Escape') {
+                          event.preventDefault()
+                          setClaimMenuOpen(false)
+                          event.currentTarget.parentElement?.querySelector('.ce-blank')?.focus()
+                        } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                          event.preventDefault()
+                          const items = Array.from(event.currentTarget.querySelectorAll('[role="menuitem"]'))
+                          if (items.length === 0) return
+                          const idx = items.indexOf(document.activeElement)
+                          const next = event.key === 'ArrowDown'
+                            ? items[(idx + 1) % items.length]
+                            : items[(idx - 1 + items.length) % items.length]
+                          next?.focus()
+                        }
+                      },
+                    },
+                      claimDesignOpen ? claimOption('claim-design', 'package', '认领设计', () => {
+                        setClaimMenuOpen(false)
+                        openPlan({ mode: 'claim', kind: 'design' })
+                      }) : null,
+                      ...claimPlatforms.map(platform => claimOption(`claim-dev-${platform.id}`, 'branch', `认领 ${platform.shortName ?? platform.name} 开发`, () => {
+                        setClaimMenuOpen(false)
+                        openPlan({ mode: 'claim', kind: 'dev', platformId: platform.id })
+                      })),
+                      claimTestOpen ? claimOption('claim-test', 'shield', '认领测试', () => {
+                        setClaimMenuOpen(false)
+                        openPlan({ mode: 'claim', kind: 'test' })
+                      }) : null,
+                    )
                   : null,
-              ),
-              claimDesignOpen || claimPlatforms.length > 0 || claimTestOpen
-                ? null
-                : h('div', { className: 'tiny muted', style: { padding: '0 14px 12px' } }, '剩余位置不在你的身份/端范围内。'),
-            )
-          : null,
+              )
+            : null,
+        ),
         !published
           ? h('div', { className: 'narep', style: { marginTop: '12px' } },
               h(DesignIcon, { name: 'file' }), '需求还没有发布；提交出第一版后，设计、开发、测试各自认领，卡片才会出现。')
@@ -7087,10 +7542,11 @@ window.__ModuleLoader__.load({
       // 过滤全部需求是最贵的一步，用 useMemo 隔离，避免无关重渲染反复算。
       const mine = useMemo(() => {
         const projectIterations = new Set((state.iterations ?? [])
-          .filter(iteration => projectId === null || iteration.projectId === projectId)
+          .filter(iteration => iteration.archived !== true && (projectId === null || iteration.projectId === projectId))
           .map(iteration => iteration.id))
         return (state.requirements ?? []).filter(requirement =>
           projectIterations.has(requirement.iterationId)
+          && !['cancelled', 'create_failed'].includes(requirement.status)
         ).filter(requirement =>
           requirement.ownerId === uid ||
           requirement.designerId === uid ||
@@ -7102,8 +7558,8 @@ window.__ModuleLoader__.load({
         if (requirement.designerId === uid && requirement.designStatus === 'changes_requested') return { tone: 'block', glyph: '!', label: '设计被退回' }
         if (requirement.designerId === uid && !['delivered', 'not_needed'].includes(requirement.designStatus)) return { tone: 'warn', glyph: '◷', label: '设计待交付' }
         if ((requirement.devTasks ?? []).some(task => task.assigneeId === uid && task.status !== 'done')) return { tone: 'warn', glyph: '◷', label: '开发待完成' }
-        if (requirement.testerId === uid && !['test_passed', 'frozen', 'released', 'done'].includes(requirement.status)) return { tone: 'warn', glyph: '◷', label: '测试待完成' }
         if (requirement.testerId === uid && requirement.status === 'test_failed') return { tone: 'block', glyph: '!', label: '测试未通过' }
+        if (requirement.testerId === uid && !['test_passed', 'frozen', 'released', 'done'].includes(requirement.status)) return { tone: 'warn', glyph: '◷', label: '测试待完成' }
         if (requirement.ownerId === uid && requirement.status === 'draft') return { tone: 'idle', glyph: '○', label: '需求待提交' }
         if (requirement.ownerId === uid && requirement.status === 'published') return { tone: 'idle', glyph: '○', label: '等各端认领' }
         return null
@@ -7209,6 +7665,7 @@ window.__ModuleLoader__.load({
     function NotificationsView({ state, onOpenRequirement, onReload, onToast }) {
       const [busy, setBusy] = useState(false)
       const [filter, setFilter] = useState('all')
+      const [limit, setLimit] = useState(30)
       const items = Array.isArray(state.notifications) ? state.notifications : []
       const unread = state.unreadNotificationCount ?? items.filter(item => item.read !== true).length
       // 服务端的通知类型是 requirement.* / design.* / iteration.* 这样的点分命名，
@@ -7236,14 +7693,13 @@ window.__ModuleLoader__.load({
           setBusy(false)
         }
       }
-      const open = async (item) => {
-        if (item.read !== true) {
-          try {
-            await api('notifications/read', { method: 'POST', body: JSON.stringify({ ids: [item.id] }) })
-            await onReload()
-          } catch (_) { /* 读取失败不阻塞跳转 */ }
-        }
+      const open = (item) => {
         if (item.requirementId) onOpenRequirement(item.requirementId)
+        if (item.read !== true) {
+          void api('notifications/read', { method: 'POST', body: JSON.stringify({ ids: [item.id] }) })
+            .then(() => onReload())
+            .catch(() => { /* 读取失败不阻塞跳转 */ })
+        }
       }
       const iconFor = (item) => {
         const kind = kindOf(item)
@@ -7272,7 +7728,7 @@ window.__ModuleLoader__.load({
             )
           : h('div', { className: 'card' },
               h('div', { className: 'card-bd', style: { padding: 0 } },
-                filtered.map(item => {
+                filtered.slice(0, limit).map(item => {
                   const icon = iconFor(item)
                   return h('div', {
                     className: `notif${item.read === true ? '' : ' unread'}`,
@@ -7294,11 +7750,19 @@ window.__ModuleLoader__.load({
                     ),
                   )
                 }),
+                filtered.length > limit
+                  ? h('div', { style: { padding: '12px', textAlign: 'center', borderTop: '1px solid var(--line)' } },
+                      h('button', {
+                        className: 'btn btn-sm btn-ghost',
+                        type: 'button',
+                        onClick: () => setLimit(n => n + 30),
+                      }, `加载更多（已显示 ${limit}/${filtered.length}）`))
+                  : null,
               ),
             ),
       )
     }
-
+
     function WorkbenchPage({ ctx, auth, kit }) {
       const workbench = useWorkbench()
       const [view, setView] = useState('iterations')
@@ -7338,6 +7802,8 @@ window.__ModuleLoader__.load({
         : (state.requirements ?? []).find(item => item.id === selectedRequirementId) ?? null
       const dockRecord = state === null ? null : dockSessionOf(selectedRequirement, state.currentUser)
       const dockSessionId = dockRecord?.sessionId ?? ''
+      const dockSessionIdRef = useRef(dockSessionId)
+      dockSessionIdRef.current = dockSessionId
       // 没加入这条需求的人没有会话坞；认领 / 加入之后它才出现。
       const dockJoined = state !== null && selectedRequirement !== null
         && requirementJoined(selectedRequirement, state.currentUser)
@@ -7351,10 +7817,21 @@ window.__ModuleLoader__.load({
         return () => { mountedRef.current = false }
       }, [])
 
-      // Cmd/Ctrl+K 聚焦迭代搜索：列表页最常用的「找东西」快捷键。
+      // Cmd/Ctrl+K 聚焦迭代搜索：跳过已被拦截事件、弹窗开启状态与输入框焦点。
       useEffect(() => {
         const onKey = (event) => {
+          if (event.defaultPrevented) return
           if ((event.metaKey || event.ctrlKey) && (event.key === 'k' || event.key === 'K')) {
+            if (typeof document !== 'undefined') {
+              if (document.querySelector('.dsh-wb-overlay') !== null) return
+              const active = document.activeElement
+              if (
+                active instanceof HTMLElement
+                && (['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) || active.isContentEditable)
+              ) {
+                return
+              }
+            }
             event.preventDefault()
             setView('iterations')
             requestAnimationFrame(() => iterationSearchRef.current?.focus())
@@ -7373,7 +7850,20 @@ window.__ModuleLoader__.load({
           }
         }
         const onKeyDown = (event) => {
-          if (event.key === 'Escape') setProjectMenuOpen(false)
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            setProjectMenuOpen(false)
+            projectMenuRef.current?.querySelector('.plugnac-project-btn')?.focus()
+          } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            const items = Array.from(projectMenuRef.current?.querySelectorAll('[role="menuitem"]') ?? [])
+            if (items.length === 0) return
+            event.preventDefault()
+            const idx = items.indexOf(document.activeElement)
+            const next = event.key === 'ArrowDown'
+              ? items[(idx + 1) % items.length]
+              : items[(idx - 1 + items.length) % items.length]
+            next?.focus()
+          }
         }
         document.addEventListener('pointerdown', onPointerDown)
         document.addEventListener('keydown', onKeyDown)
@@ -7470,13 +7960,14 @@ window.__ModuleLoader__.load({
 
       const openSession = useCallback((sessionId) => {
         if (typeof sessionId !== 'string' || sessionId === '') return
-        // 需求页的会话常驻右侧坞：只把焦点还给坞，不切到 DSH 的会话工作区。
-        const dock = document.querySelector('.dsh-wb-dock')
-        if (dock !== null) {
-          dock.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-          const input = dock.querySelector('[data-composer-input="true"]')
-          if (input instanceof HTMLElement) input.focus()
-          return
+        if (sessionId === dockSessionIdRef.current) {
+          const dock = document.querySelector('.dsh-wb-dock')
+          if (dock !== null) {
+            dock.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+            const input = dock.querySelector('[data-composer-input="true"]')
+            if (input instanceof HTMLElement) input.focus()
+            return
+          }
         }
         try { ctx.uiWorkspace.openSession(sessionId) } catch (reason) { console.warn('[dsh-workbench] open session failed', reason) }
       }, [ctx])
@@ -7946,22 +8437,6 @@ window.__ModuleLoader__.load({
                 h('button', { type: 'button', className: 'dsh-wb-btn', onClick: () => { void workbench.reload() } }, '立即重连'))
             : null,
           h('header', { className: 'topbar' },
-            h('div', { className: 'dsh-wb-drawer-toggles' },
-              h('button', {
-                type: 'button',
-                className: 'dsh-wb-drawer-btn',
-                title: '迭代与需求',
-                'aria-label': '展开迭代与需求',
-                onClick: (event) => event.currentTarget.closest('.dsh-wb-design')?.classList.toggle('drawer-left-open'),
-              }, h(DesignIcon, { name: 'iter' })),
-              h('button', {
-                type: 'button',
-                className: 'dsh-wb-drawer-btn',
-                title: '详情与对话',
-                'aria-label': '展开详情与对话',
-                onClick: (event) => event.currentTarget.closest('.dsh-wb-design')?.classList.toggle('drawer-right-open'),
-              }, h(DesignIcon, { name: 'inbox' })),
-            ),
             h('div', { className: 'plugnac' },
               h('div', { className: 'plugnac-project', ref: projectMenuRef },
                 h('button', {
@@ -8057,11 +8532,6 @@ window.__ModuleLoader__.load({
           ),
           h('div', { className: 'dsh-wb-shell-body' },
             h('div', { className: stageActive ? 'scroll is-stage' : 'scroll' },
-            workbench.error !== null && workbench.error !== ''
-              ? h('div', { className: 'page', style: { paddingBottom: 0 } },
-                  h('div', { className: 'banner banner--mock' }, h(DesignIcon, { name: 'alert' }), h('span', null, workbench.error)),
-                )
-              : null,
             stageActive
               ? h('div', { className: 'dsh-wb-stage' },
                   h('div', { className: 'dsh-wb-stage-body' },
@@ -8071,22 +8541,23 @@ window.__ModuleLoader__.load({
                           canvasKind === 'design'
                             ? '设计先在设计会话里开始，画布会显示这一版的设计稿。'
                             : '右侧先创建你的会话，再打开原型画布。')
-                      : h(DesignStudioCanvas, {
-                          sid: canvasSid,
-                          ctx,
-                          targetPath: canvasTarget?.path ?? '',
-                          kind: canvasKind,
-                          currentWorkId: selectedRequirement.id,
-                          // 产品负责人可编辑原型；设计负责人可编辑设计画布，其他人只读。
-                          readOnly: !canvasEditable,
-                          // 画布「版本」面板里同时列出需求提交时定格的原型版本：
-                          // 本机快照是每轮对话的过程稿，提交版本才是需求卡上的 v1、v2。
-                          requirementVersions: canvasKind === 'prototype'
-                            ? (Array.isArray(selectedRequirement.prototypeVersions) ? selectedRequirement.prototypeVersions : [])
-                            : [],
-                          onOpenRequirementVersion: openRequirementVersion,
-                          onOpenWork: openWorkInside,
-                        }),
+                      : h(ErrorBoundary, { label: '设计画布' },
+                          h(DesignStudioCanvas, {
+                            sid: canvasSid,
+                            ctx,
+                            targetPath: canvasTarget?.path ?? '',
+                            kind: canvasKind,
+                            currentWorkId: selectedRequirement.id,
+                            // 产品负责人可编辑原型；设计负责人可编辑设计画布，其他人只读。
+                            readOnly: !canvasEditable,
+                            // 画布「版本」面板里同时列出需求提交时定格的原型版本：
+                            // 本机快照是每轮对话的过程稿，提交版本才是需求卡上的 v1、v2。
+                            requirementVersions: canvasKind === 'prototype'
+                              ? (Array.isArray(selectedRequirement.prototypeVersions) ? selectedRequirement.prototypeVersions : [])
+                              : [],
+                            onOpenRequirementVersion: openRequirementVersion,
+                            onOpenWork: openWorkInside,
+                          })),
                   ),
                 )
               : view === 'iterations'
@@ -8161,21 +8632,23 @@ window.__ModuleLoader__.load({
             ),
             // 会话坞只属于这条需求上的参与者；认领后才会出现，没加入的人看到整页卡片墙。
             view === 'requirement' && dockJoined
-              ? h(SessionDock, {
-                  ctx,
-                  kit,
-                  state,
-                  requirement: selectedRequirement,
-                  creating: autoSession.status === 'creating',
-                  createError: autoSession.error,
-                  waitingForPublish: (selectedRequirement.versions ?? []).length === 0
-                    && sessionTypeForRole(state.currentUser) !== 'requirement',
-                  onRetry: retryAutoSession,
-                  width: dockWidth,
-                  onResizeStart: beginDockResize,
-                  onResizeReset: resetDockWidth,
-                  onResizeStep: stepDockWidth,
-                })
+              ? h(ErrorBoundary, { label: '会话坞' },
+                  h(SessionDock, {
+                    ctx,
+                    kit,
+                    state,
+                    requirement: selectedRequirement,
+                    creating: autoSession.status === 'creating',
+                    createError: autoSession.error,
+                    waitingForPublish: (selectedRequirement.versions ?? []).length === 0
+                      && sessionTypeForRole(state.currentUser) !== 'requirement',
+                    onRetry: retryAutoSession,
+                    width: dockWidth,
+                    onResizeStart: beginDockResize,
+                    onResizeReset: resetDockWidth,
+                    onResizeStep: stepDockWidth,
+                  }),
+                )
               : null,
           ),
         ),
@@ -8222,7 +8695,7 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------------
     // Right sidebar tab
     // ---------------------------------------------------------------------
-
+
     function canvasTargetSatisfied(current, targetPath) {
       const target = current && current.target
       if (!target || target.kind !== 'file') return false
@@ -8598,7 +9071,6 @@ window.__ModuleLoader__.load({
       const workIds = useMemo(() => {
         const ids = []
         for (const iteration of (state?.iterations ?? [])) {
-          if (iteration.archived === true) continue
           for (const requirement of iterationRequirements(state, iteration.id)) {
             const count = kind === 'design'
               ? (requirement.designScreens?.length ?? 0)
@@ -8618,7 +9090,7 @@ window.__ModuleLoader__.load({
           return
         }
         if (typeof work?.sessionId !== 'string' || work.sessionId === '') {
-          publishCommandToast({ seq: ++commandToastSeq, name: kind === 'design' ? '设计稿' : '原型', kind: 'info', text: kind === 'design' ? '这条需求还没有设计会话，先在设计会话里交付设计稿。' : '这条需求还没有可进入的需求会话。' })
+          publishCommandToast({ name: kind === 'design' ? '设计稿' : '原型', kind: 'info', text: kind === 'design' ? '这条需求还没有设计会话，先在设计会话里交付设计稿。' : '这条需求还没有可进入的需求会话。' })
           return
         }
         try { ctx.uiWorkspace.openSession(work.sessionId) } catch (reason) { console.warn('[dsh-workbench] open session failed', reason) }
@@ -8758,12 +9230,13 @@ window.__ModuleLoader__.load({
         event.target.value = ''
         if (file === null) return
         if (!/^image\/(png|jpeg|webp|gif)$/i.test(file.type)) {
-          publishCommandToast({ seq: ++commandToastSeq, name: '草稿图', kind: 'error', text: '只支持 PNG、JPEG、WebP、GIF 图片。' })
+          publishCommandToast({ name: '草稿图', kind: 'error', text: '只支持 PNG、JPEG、WebP、GIF 图片。' })
           return
         }
-        const editor = document.querySelector('[data-lexical-editor="true"]')
+        const editor = document.querySelector('.dsh-wb-dock [data-lexical-editor="true"]')
+          ?? document.querySelector('[data-lexical-editor="true"]')
         if (editor === null) {
-          publishCommandToast({ seq: ++commandToastSeq, name: '草稿图', kind: 'error', text: '没找到聊天输入框，先打开一个会话。' })
+          publishCommandToast({ name: '草稿图', kind: 'error', text: '没找到聊天输入框，先打开一个会话。' })
           return
         }
         try {
@@ -8778,10 +9251,10 @@ window.__ModuleLoader__.load({
           }
           editor.focus()
           editor.dispatchEvent(paste)
-          publishCommandToast({ seq: ++commandToastSeq, name: '草稿图', kind: 'info', text: '草稿图已放进输入框，补一句说明再发送。' })
+          publishCommandToast({ name: '草稿图', kind: 'info', text: '草稿图已放进输入框，补一句说明再发送。' })
         } catch (reason) {
           console.warn('[dsh-workbench] 草稿图放进输入框失败', reason)
-          publishCommandToast({ seq: ++commandToastSeq, name: '草稿图', kind: 'error', text: '没能放进输入框，也可以直接把图片拖进输入框。' })
+          publishCommandToast({ name: '草稿图', kind: 'error', text: '没能放进输入框，也可以直接把图片拖进输入框。' })
         }
       }
       return h('span', { className: 'dsh-wb-draftimg' },
@@ -8813,7 +9286,7 @@ window.__ModuleLoader__.load({
         },
           h('button', { className: 'dsh-wb-toast-close', type: 'button', 'aria-label': '关闭提示', onClick: () => dismissToast(toast.seq) }, '×'),
           h('div', { className: 'dsh-wb-command-toast-head' },
-            toast.name ? h('code', null, `/${toast.name}`) : null,
+            toast.name ? h('code', null, toast.command ? `/${toast.name}` : toast.name) : null,
             h('span', null, toast.kind === 'error' ? '出错了' : '已完成'),
           ),
           h('div', { className: 'dsh-wb-command-toast-body' }, toast.text || '（无输出）'),
@@ -8852,7 +9325,7 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------------
     // Apply
     // ---------------------------------------------------------------------
-
+
     function apply(ctx) {
       ensureStyles()
       // 容器部署时随机预览端口只在容器内可达；让内嵌画布改走服务端打包的 srcdoc。
@@ -8934,8 +9407,8 @@ window.__ModuleLoader__.load({
       ctx.on('command/executed', (_sessionId, commandName, result) => {
         if (typeof commandName !== 'string' || !commandName.startsWith('wb-')) return
         publishCommandToast({
-          seq: ++commandToastSeq,
           name: commandName,
+          command: true,
           kind: result?.kind === 'error' ? 'error' : 'success',
           text: typeof result?.text === 'string' ? result.text : '',
         })

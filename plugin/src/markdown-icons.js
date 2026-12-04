@@ -1,7 +1,8 @@
     function DesignIcon({ name, size = 16, className = 'ic', ...rest }) {
-      // 图标精灵按需注入：第一次真正渲染图标时才把 <symbol> 塞进 body，
-      // 不再在样式装配阶段无条件注入，减少不需要时的首屏 DOM。
-      ensureDesignIcons()
+      // 图标精灵按需注入：在 effect 中把 <symbol> 塞进 body，避免渲染期副作用。
+      useEffect(() => {
+        ensureDesignIcons()
+      }, [])
       return h('svg', { className, width: size, height: size, 'aria-hidden': 'true', focusable: 'false', ...rest },
         h('use', { href: `#i-${name}` }))
     }
@@ -31,19 +32,38 @@
       const blocks = []
       let index = 0
       let key = 0
+      const isTableRow = (value) => /^\s*\|.*\|\s*$/.test(value)
+      const isTableSep = (value) => /^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/.test(value)
+      const splitTableRow = (row) => {
+        const trimmed = row.trim().replace(/^\|/, '').replace(/\|$/, '')
+        const cells = []
+        let current = ''
+        let inCode = false
+        for (let i = 0; i < trimmed.length; i += 1) {
+          const ch = trimmed[i]
+          if (ch === '`') {
+            inCode = !inCode
+            current += ch
+          } else if (ch === '|' && !inCode) {
+            cells.push(current.trim())
+            current = ''
+          } else {
+            current += ch
+          }
+        }
+        cells.push(current.trim())
+        return cells
+      }
       while (index < lines.length) {
         const line = lines[index]
         if (/^\s*$/.test(line)) { index += 1; continue }
         // 表格：| a | b | 换行 | --- | --- | 换行若干数据行（产品文档常用）。
-        const isTableRow = (value) => /^\s*\|.*\|\s*$/.test(value)
-        const isTableSep = (value) => /^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/.test(value)
         if (isTableRow(line) && index + 1 < lines.length && isTableSep(lines[index + 1])) {
-          const splitRow = (row) => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => cell.trim())
-          const header = splitRow(line)
+          const header = splitTableRow(line)
           index += 2
           const rows = []
           while (index < lines.length && isTableRow(lines[index])) {
-            rows.push(splitRow(lines[index]))
+            rows.push(splitTableRow(lines[index]))
             index += 1
           }
           const headerCells = header.map((cell, ci) => h('th', { key: `th-${ci}` }, ...markdownInline(cell, `th${key}-${ci}`)))
@@ -111,7 +131,8 @@
           && !/^\s*```/.test(lines[index])
           && !/^\s*>\s?/.test(lines[index])
           && !/^\s*\d+[.)]\s+/.test(lines[index])
-          && !/^\s*[-*+]\s+/.test(lines[index])) {
+          && !/^\s*[-*+]\s+/.test(lines[index])
+          && !(isTableRow(lines[index]) && index + 1 < lines.length && isTableSep(lines[index + 1]))) {
           paragraph.push(lines[index].trim())
           index += 1
         }
@@ -126,8 +147,10 @@
     }
 
     function MarkdownText({ text, className = '' }) {
-      if (String(text ?? '').trim() === '') return null
-      return h('div', { className: `dsh-wb-md ${className}`.trim() }, markdownBlocks(text))
+      const normalized = String(text ?? '')
+      const blocks = useMemo(() => (normalized.trim() === '' ? null : markdownBlocks(normalized)), [normalized])
+      if (blocks === null) return null
+      return h('div', { className: `dsh-wb-md ${className}`.trim() }, blocks)
     }
 
     function ensureDesignIcons() {

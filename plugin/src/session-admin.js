@@ -218,7 +218,9 @@
       const [auditLoading, setAuditLoading] = useState(false)
       const [syncResult, setSyncResult] = useState(null)
       const [pendingToggle, setPendingToggle] = useState(null)
-      const modal = useModalBehavior(onClose)
+      const [usersLimit, setUsersLimit] = useState(50)
+      const [auditLimit, setAuditLimit] = useState(30)
+      const modal = useModalBehavior(onClose, busy === '')
       const users = state.users ?? []
       const platformName = (id) => state.platforms.find(item => item.id === id)?.name ?? id
       const rolesOf = (user) => roleDrafts[user.id] ?? (Array.isArray(user.roles) ? user.roles : [])
@@ -293,18 +295,20 @@
             ),
             h('button', { className: 'dsh-wb-rqbar-toggle', type: 'button', onClick: onClose, title: '关闭', 'aria-label': '关闭' }, '×'),
           ),
-          h('div', { className: 'dsh-wb-admin-tabs' },
+          h('div', { className: 'dsh-wb-admin-tabs', role: 'tablist' },
             [['users', '用户与角色'], ['dingtalk', '钉钉同步'], ['integrations', '集成状态'], ['audit', '审计事件']].map(([id, label]) =>
               h('button', {
                 key: id,
                 type: 'button',
+                role: 'tab',
+                'aria-selected': tab === id,
                 className: `dsh-wb-btn dsh-wb-btn--sm${tab === id ? ' dsh-wb-btn--primary' : ''}`,
                 onClick: () => setTab(id),
               }, label)),
           ),
           tab === 'users'
             ? h('div', { className: 'dsh-wb-admin-list' },
-                users.map(user => h('div', { className: 'dsh-wb-admin-row', key: user.id },
+                users.slice(0, usersLimit).map(user => h('div', { className: 'dsh-wb-admin-row', key: user.id },
                   h('div', { className: 'dsh-wb-admin-row-main' },
                     h('b', null, user.name, h('span', { className: 'dsh-wb-platform-short' }, user.id)),
                     h('span', { className: 'dsh-wb-platform-row-meta' },
@@ -361,6 +365,13 @@
                         }, user.active === false ? '启用' : '停用'),
                       ),
                 )),
+                users.length > usersLimit
+                  ? h('button', {
+                      className: 'dsh-wb-btn dsh-wb-btn--sm',
+                      type: 'button',
+                      onClick: () => setUsersLimit(n => n + 50),
+                    }, `加载更多（已显示 ${usersLimit}/${users.length}）`)
+                  : null,
               )
             : null,
           tab === 'dingtalk'
@@ -400,12 +411,19 @@
                   : audit.length === 0
                     ? h('div', { className: 'dsh-wb-note' }, '还没有审计事件。')
                     : h('div', { className: 'dsh-wb-admin-audit' },
-                      audit.map(event => h('div', { className: 'dsh-wb-admin-audit-row', key: event.id },
+                      audit.slice(0, auditLimit).map(event => h('div', { className: 'dsh-wb-admin-audit-row', key: event.id },
                         h('span', { className: 'dsh-wb-admin-audit-time' }, relativeTime(event.at)),
                         h('b', null, auditActionLabel(event.type)),
                         h('span', null, event.actorId ?? '系统'),
                         h('span', { className: 'dsh-wb-admin-audit-payload', title: event.type }, auditPayloadText(event.payload)),
                       )),
+                      audit.length > auditLimit
+                        ? h('button', {
+                            className: 'dsh-wb-btn dsh-wb-btn--sm',
+                            type: 'button',
+                            onClick: () => setAuditLimit(n => n + 30),
+                          }, `加载更多（已显示 ${auditLimit}/${audit.length}）`)
+                        : null,
                     ),
               )
             : null,

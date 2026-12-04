@@ -9,7 +9,13 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const BIN = process.env.BIN ?? path.join(ROOT, 'server', 'target', 'debug', 'dsh-workbench-server')
+const BIN = process.env.BIN ?? path.join(
+  ROOT,
+  'server',
+  'target',
+  'debug',
+  process.platform === 'win32' ? 'dsh-workbench-server.exe' : 'dsh-workbench-server',
+)
 const PORT = Number(process.env.HOST_TEST_PORT ?? 3213)
 const BASE = `http://127.0.0.1:${PORT}`
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-workbench-bff-'))
@@ -22,6 +28,7 @@ let pass = 0
 let fail = 0
 let serverChild = null
 let bff = null
+let logFd = null
 
 function ok(label) {
   pass += 1
@@ -103,7 +110,7 @@ async function stopServer() {
 
 try {
   fs.mkdirSync(WORKBENCH_BASE, { recursive: true })
-  const logFd = fs.openSync(LOG, 'w')
+  logFd = fs.openSync(LOG, 'w')
   serverChild = spawn(BIN, [], {
     env: {
       ...process.env,
@@ -118,6 +125,9 @@ try {
 
   process.env.DSH_HOME = DSH_HOME
   process.env.DSH_WORKBENCH_BASE = WORKBENCH_BASE
+  // 模拟 Kiri 容器经非回环地址转发进来的 BFF 请求。
+  process.env.WORKBENCH_ALLOW_REMOTE_BFF = '1'
+  process.env.DSH_WORKBENCH_PER_USER_DIRS = '1'
   process.env.WORKBENCH_SERVER_URL = BASE
   process.env.WORKBENCH_INTERNAL_TOKEN = 'dsh-workbench-poc-internal-token'
 
@@ -135,6 +145,8 @@ try {
 
   const config = await jsonFetch('/dsh-workbench/api/auth/config')
   check('mock 登录配置可读取', config.status === 200 && config.data?.provider === 'mock')
+  check('远端请求仍保留 Mock 测试用户名单', Array.isArray(config.data?.mock?.users) && config.data.mock.users.length === 8, JSON.stringify(config.data))
+  check('远端配置不暴露本机目录', config.data?.defaultBaseDir === undefined, JSON.stringify(config.data))
   check('公开配置不含服务端密钥', !/secret|token/i.test(JSON.stringify(config.data ?? {})), JSON.stringify(config.data))
 
   console.log('== 登录与 Cookie ==')
@@ -148,13 +160,31 @@ try {
   check('浏览器登录响应不回传 JWT', lisiLogin.data?.token === undefined, lisiLogin.text)
   const desktopLogin = await jsonFetch('/dsh-workbench/api/auth/mock', { method: 'POST', body: { userId: 'lisi' } })
   check('桌面端登录响应带回 JWT', typeof desktopLogin.data?.token === 'string' && desktopLogin.data.token !== '', desktopLogin.text)
+  const nullOriginLogin = await jsonFetch('/dsh-workbench/api/auth/mock', {
+    method: 'POST',
+    headers: { origin: 'null' },
+    body: { userId: 'lisi' },
+  })
+  check('Origin: null 被拒绝且不返回 JWT', nullOriginLogin.status === 403 && nullOriginLogin.data?.token === undefined, nullOriginLogin.text)
+  const forgedRefererLogin = await jsonFetch('/dsh-workbench/api/auth/mock', {
+    method: 'POST',
+    headers: { origin: bff.base, referer: 'dsh-app://app' },
+    body: { userId: 'lisi' },
+  })
+  check('伪造 Referer 不返回明文 JWT', forgedRefererLogin.status === 200 && forgedRefererLogin.data?.token === undefined, forgedRefererLogin.text)
   const lisiCookie = lisiLogin.cookie
 
   const lisiState = await jsonFetch('/dsh-workbench/api/state', { cookie: lisiCookie })
   check('登录后 state 返回 200', lisiState.status === 200, `HTTP ${lisiState.status}`)
-  check('state 使用本机顶级文件夹', lisiState.data?.baseDir === WORKBENCH_BASE, lisiState.data?.baseDir)
+  check('state 使用当前用户独立顶级文件夹', lisiState.data?.baseDir === path.join(WORKBENCH_BASE, 'lisi'), lisiState.data?.baseDir)
   const requirements = lisiState.data?.requirements ?? []
-  check('需求带本机目录', requirements.length > 0 && requirements.every((item) => String(item.folderPath).startsWith(WORKBENCH_BASE)))
+  check('需求带当前用户本机目录', requirements.length > 0 && requirements.every((item) => String(item.folderPath).startsWith(path.join(WORKBENCH_BASE, 'lisi'))))
+
+  console.log('== 多人顶级目录隔离 ==')
+  const wangwuLogin = await jsonFetch('/dsh-workbench/api/auth/mock', { method: 'POST', headers: browserLoginHeaders, body: { userId: 'wangwu' } })
+  const wangwuState = await jsonFetch('/dsh-workbench/api/state', { cookie: wangwuLogin.cookie })
+  check('不同用户拥有不同顶级目录', lisiState.data?.baseDir !== wangwuState.data?.baseDir, `${lisiState.data?.baseDir} / ${wangwuState.data?.baseDir}`)
+  check('每个目录按用户 id 命名', path.basename(String(wangwuState.data?.baseDir ?? '')) === 'wangwu', wangwuState.data?.baseDir)
 
   console.log('== 会话认领与防串号 ==')
   const sessionId = `bff-test-${Date.now()}`
@@ -162,7 +192,9 @@ try {
     method: 'POST', cookie: lisiCookie, body: { sessionId }, headers: { origin: bff.base },
   })
   check('没有工作台记录的会话不能被认领', unboundClaim.status === 404, `HTTP ${unboundClaim.status}`)
-  check('local.json 权限为 600', (fs.statSync(mod.__test.localFile()).mode & 0o777) === 0o600)
+  if (process.platform !== 'win32') {
+    check('local.json 权限为 600', (fs.statSync(mod.__test.localFile()).mode & 0o777) === 0o600)
+  }
 
   const zhangsanLogin = await jsonFetch('/dsh-workbench/api/auth/mock', { method: 'POST', headers: browserLoginHeaders, body: { userId: 'zhangsan' } })
   const leadCreate = await jsonFetch('/dsh-workbench/api/requirements', {
@@ -177,7 +209,7 @@ try {
   const createdRequirement = (productState.data?.requirements ?? []).find(item => item.title === '产品可以新建需求')
   check(
     '需求目录按名称命名，不带编号',
-    String(createdRequirement?.folderPath ?? '').endsWith('/产品可以新建需求'),
+    path.basename(String(createdRequirement?.folderPath ?? '')) === '产品可以新建需求',
     createdRequirement?.folderPath ?? '',
   )
   const requirementDir = String(createdRequirement.folderPath)
@@ -222,7 +254,7 @@ try {
   )
   check('代码浏览器仍能读 .gitignore', readGitignore.status === 200, `HTTP ${readGitignore.status}`)
 
-  const sessionRoot = path.join(WORKBENCH_BASE, 'ITER-TEST')
+  const sessionRoot = path.join(WORKBENCH_BASE, 'lisi', 'ITER-TEST')
   const artifactDir = path.join(sessionRoot, '资料目录')
   fs.mkdirSync(sessionRoot, { recursive: true })
   const sessionRecord = await jsonFetch(`/dsh-workbench/api/requirements/${encodeURIComponent(createdRequirement.id)}/sessions`, {
@@ -305,11 +337,20 @@ try {
     method: 'POST', cookie: lisiCookie, body: { sessionId: 'bff-cross-site' }, headers: { 'sec-fetch-site': 'cross-site' },
   })
   check('Sec-Fetch-Site 跨站写请求被拒绝', crossSite.status === 403, `HTTP ${crossSite.status}`)
+  // 桌面壳转发只剥 origin/cookie/sec-fetch-site，sec-fetch-mode/dest 会透传，
+  // 这类请求不能被当成跨站。
+  const proxied = await jsonFetch('/dsh-workbench/api/sessions/claim', {
+    method: 'POST',
+    cookie: lisiCookie,
+    body: { sessionId: 'bff-proxied' },
+    headers: { 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty' },
+  })
+  check('桌面壳转发的写请求不被判跨站', proxied.status !== 403, `HTTP ${proxied.status}`)
   const webhook = await jsonFetch('/dsh-workbench/api/webhooks/gitlab', { cookie: lisiCookie })
   check('浏览器代理禁止访问 webhooks', webhook.status === 403, `HTTP ${webhook.status}`)
-  const put = await jsonFetch('/dsh-workbench/api/state', { method: 'PUT', cookie: lisiCookie, body: {} })
+  const put = await jsonFetch('/dsh-workbench/api/state', { method: 'PUT', cookie: lisiCookie, headers: { origin: bff.base }, body: {} })
   check('代理只允许 GET/HEAD/POST/DELETE', put.status === 405, `HTTP ${put.status}`)
-  const remove = await jsonFetch('/dsh-workbench/api/requirements/bff-missing', { method: 'DELETE', cookie: lisiCookie })
+  const remove = await jsonFetch('/dsh-workbench/api/requirements/bff-missing', { method: 'DELETE', cookie: lisiCookie, headers: { origin: bff.base } })
   check('DELETE 会转发到服务端（不存在的需求返回 404）', remove.status === 404, `HTTP ${remove.status}`)
 
   console.log('== 预览票据 ==')
@@ -363,11 +404,12 @@ try {
   check('空白画布不计入设计稿', (blankRequirement?.designFiles ?? []).length === 0, JSON.stringify(blankRequirement?.designFiles))
 
   console.log('== 本地文件夹边界 ==')
+  const otherUserDir = wangwuState.data.baseDir
   const outside = await jsonFetch('/dsh-workbench/api/folders/ensure', {
-    method: 'POST', cookie: lisiCookie, body: { parent: os.tmpdir(), name: 'escape' }, headers: { origin: bff.base },
+    method: 'POST', cookie: lisiCookie, body: { parent: otherUserDir, name: 'escape' }, headers: { origin: bff.base },
   })
-  check('禁止在顶级文件夹外建需求目录', outside.status === 403, `HTTP ${outside.status}`)
-  const iterationDir = path.join(WORKBENCH_BASE, 'ITER-TEST')
+  check('禁止在其他用户顶级目录建需求目录', outside.status === 403, `HTTP ${outside.status}`)
+  const iterationDir = path.join(WORKBENCH_BASE, 'lisi', 'ITER-TEST')
   fs.mkdirSync(iterationDir, { recursive: true })
   const traversal = await jsonFetch('/dsh-workbench/api/folders/ensure', {
     method: 'POST', cookie: lisiCookie, body: { parent: iterationDir, name: '../escape' }, headers: { origin: bff.base },
@@ -380,7 +422,7 @@ try {
     traversal.text,
   )
   const topLevel = await jsonFetch('/dsh-workbench/api/folders/ensure', {
-    method: 'POST', cookie: lisiCookie, body: { parent: WORKBENCH_BASE, name: 'ITER-TOP' }, headers: { origin: bff.base },
+    method: 'POST', cookie: lisiCookie, body: { parent: lisiState.data.baseDir, name: 'ITER-TOP' }, headers: { origin: bff.base },
   })
   check(
     '允许在顶级文件夹下建迭代目录',
@@ -401,7 +443,7 @@ try {
     `${sameName1.text} ${sameName2.text}`,
   )
   const rootFolder = await jsonFetch('/dsh-workbench/api/onboarding/complete', {
-    method: 'POST', cookie: lisiCookie, body: { topLevelFolder: '/', platformIds: [], activeRole: null }, headers: { origin: bff.base },
+    method: 'POST', cookie: lisiCookie, body: { topLevelFolder: path.parse(process.cwd()).root, platformIds: [], activeRole: null }, headers: { origin: bff.base },
   })
   check('禁止把文件系统根目录设为顶级文件夹', rootFolder.status === 403, `HTTP ${rootFolder.status}`)
 
@@ -426,7 +468,7 @@ try {
   check('需求目录随需求一起删除', !fs.existsSync(doomedFolder), doomedFolder)
   check(
     '删除结果带清理明细',
-    Array.isArray(doomedDelete.data?.deletedFolders) && doomedDelete.data.deletedFolders.includes(doomedFolder),
+    Array.isArray(doomedDelete.data?.deletedFolders) && doomedDelete.data.deletedFolders.includes(path.basename(doomedFolder)),
     JSON.stringify(doomedDelete.data?.deletedFolders),
   )
   check('删除不影响同级的其他目录', fs.existsSync(path.join(sibling, 'keep.txt')), sibling)
@@ -457,5 +499,9 @@ try {
 } finally {
   if (bff !== null) await new Promise((resolve) => bff.server.close(resolve))
   await stopServer()
-  fs.rmSync(TMP, { recursive: true, force: true })
+  if (logFd !== null) {
+    try { fs.closeSync(logFd) } catch {}
+    logFd = null
+  }
+  fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 }

@@ -1,9 +1,9 @@
 import { httpError } from './util.js'
 import { serverAs } from './server.js'
 import { findMappedRecord } from './state.js'
-import { statusLabel, actionLabel, requirementSummaryLine } from './format.js'
+import { statusLabel, actionLabel, platformName, requirementSummaryLine } from './format.js'
 import { actorIdFromExec, stateFor, requirementFolder, prepareDesignDelivery, submitRequirementNow, iterationFromState } from './ops.js'
-import { currentWorkbenchRole, onWorkbenchRoleChange, roleCanUse } from './skills.js'
+import { activeWorkbenchRoles, onWorkbenchRoleChange, recordWorkbenchUserRole, roleCanUse, workbenchRolesForUser } from './skills.js'
 
 // ---------------------------------------------------------------------------
 // Commands
@@ -63,9 +63,14 @@ export const COMMANDS = [
       const action = parts.shift() ?? ''
       const actorId = actorIdFromExec(local, { agent })
       if (action === 'claim') {
-        // 编号是可选的第一项：数字和日期当作工期参数。
+        // 编号是可选的第一项：数字、日期和 clear 当作工期参数。
         let explicit = ''
-        if (parts.length > 0 && !/^\d+(?:\.\d+)?$/.test(parts[0]) && !/^\d{4}-\d{2}-\d{2}$/.test(parts[0])) {
+        if (
+          parts.length > 0
+          && !/^\d+(?:\.\d+)?$/.test(parts[0])
+          && !/^\d{4}-\d{2}-\d{2}$/.test(parts[0])
+          && parts[0].toLowerCase() !== 'clear'
+        ) {
           explicit = parts.shift()
         }
         const plan = commandPlanArgs(parts)
@@ -107,21 +112,26 @@ export const COMMANDS = [
         const { state, requirement } = await commandStateAndRequirement(local, actorId, agent, parts.shift() ?? '')
         return { kind: 'success', text: commandStatusText(state, requirement) }
       }
+      let explicit = ''
+      if (parts.length > 0 && /^[A-Za-z]\d+-\d+$/.test(parts[0])) {
+        explicit = parts.shift()
+      }
       const platformId = parts.shift() ?? ''
       if (!['claim', 'start', 'finish', 'reopen'].includes(action) || platformId === '') {
-        return { kind: 'error', text: '用法：/dev-now claim 平台 [人天] [结束日期] | start|finish|reopen 平台 [说明]' }
+        return { kind: 'error', text: '用法：/dev-now claim [需求编号] 平台 [人天] [结束日期] | start|finish|reopen [需求编号] 平台 [说明]' }
       }
-      const ref = await commandRequirementRef(local, actorId, agent, '')
+      const ref = await commandRequirementRef(local, actorId, agent, explicit)
       const body = action === 'finish'
         ? { platformId, note: parts.join(' ') }
         : action === 'claim'
           ? { platformId, ...commandPlanArgs(parts) }
           : { platformId }
+      const state = await stateFor(actorId)
       const result = await serverAs(actorId, `/requirements/${encodeURIComponent(ref)}/dev-${action}`, 'POST', body)
       const task = (result.requirement.devTasks ?? []).find(item => item.platformId === platformId)
       return {
         kind: 'success',
-        text: `已${actionLabel(action)}：${result.requirement.code} 的 ${platformId}，需求状态 ${statusLabel(result.requirement.status)}`
+        text: `已${actionLabel(action)}：${result.requirement.code} 的 ${platformName(state, platformId)}，需求状态 ${statusLabel(result.requirement.status)}`
           + (action === 'claim' ? commandPlanText(task?.estimateDays, task?.plannedStartDate, task?.plannedEndDate) : '')
           + '。',
       }
@@ -141,9 +151,13 @@ export const COMMANDS = [
         return { kind: 'success', text: commandStatusText(state, requirement) }
       }
       if (!['claim', 'start', 'pass', 'fail'].includes(action)) {
-        return { kind: 'error', text: '用法：/test-now claim [人天] [结束日期] | start|pass|fail [说明]' }
+        return { kind: 'error', text: '用法：/test-now [需求编号] claim [人天] [结束日期] | start|pass|fail [需求编号] [说明]' }
       }
-      const ref = await commandRequirementRef(local, actorId, agent, '')
+      let explicit = ''
+      if (parts.length > 0 && /^[A-Za-z]\d+-\d+$/.test(parts[0])) {
+        explicit = parts.shift()
+      }
+      const ref = await commandRequirementRef(local, actorId, agent, explicit)
       const result = await serverAs(actorId, `/requirements/${encodeURIComponent(ref)}/test-${action}`, 'POST',
         action === 'claim' ? commandPlanArgs(parts) : { note: parts.join(' ') })
       return {
@@ -181,19 +195,24 @@ export const COMMANDS = [
         }
       }
       if (action === 'plan') {
+        let explicit = ''
+        if (parts.length > 0 && /^[A-Za-z]\d+-\d+$/.test(parts[0])) {
+          explicit = parts.shift()
+        }
         const kindText = parts.shift() ?? ''
         const kind = ['design', 'dev', 'test'].includes(kindText) ? kindText : ''
-        if (kind === '') return { kind: 'error', text: '用法：/lead-now plan design|dev|test [平台] 人天|结束日期|clear' }
+        if (kind === '') return { kind: 'error', text: '用法：/lead-now plan [需求编号] design|dev|test [平台] 人天|结束日期|clear' }
         const platformId = kind === 'dev' ? (parts.shift() ?? '') : ''
         if (kind === 'dev' && platformId === '') {
-          return { kind: 'error', text: '用法：/lead-now plan dev 平台 人天|结束日期|clear' }
+          return { kind: 'error', text: '用法：/lead-now plan [需求编号] dev 平台 人天|结束日期|clear' }
         }
-        const clearEstimate = parts[0] === 'clear'
+        const clearEstimate = parts[0]?.toLowerCase() === 'clear'
         const plan = clearEstimate ? { clearEstimate: true } : commandPlanArgs(parts)
         if (!clearEstimate && plan.estimateDays == null && plan.endDate == null) {
           return { kind: 'error', text: '请给出人天、结束日期或 clear' }
         }
-        const ref = await commandRequirementRef(local, actorId, agent, '')
+        const state = await stateFor(actorId)
+        const ref = await commandRequirementRef(local, actorId, agent, explicit)
         const result = await serverAs(actorId, `/requirements/${encodeURIComponent(ref)}/work-plan`, 'POST', {
           kind, platformId: platformId === '' ? undefined : platformId, ...plan,
         })
@@ -203,13 +222,13 @@ export const COMMANDS = [
           : kind === 'test'
             ? saved.testEstimateDays
             : (saved.devTasks ?? []).find(task => task.platformId === platformId)?.estimateDays
-        return { kind: 'success', text: `已更新 ${saved.code} 的${kind === 'design' ? '设计' : kind === 'test' ? '测试' : ` ${platformId} 开发`}工期：${days != null ? `${days} 人天` : '待定'}。` }
+        return { kind: 'success', text: `已更新 ${saved.code} 的${kind === 'design' ? '设计' : kind === 'test' ? '测试' : ` ${platformName(state, platformId)} 开发`}工期：${days != null ? `${days} 人天` : '待定'}。` }
       }
       if (action === 'scope') {
         let explicit = ''
-        if (parts.length > 0 && !['in', 'out', '纳入', '移出'].includes(parts[0])) explicit = parts.shift()
+        if (parts.length > 0 && !['in', 'out', '纳入', '移出'].includes(parts[0].toLowerCase())) explicit = parts.shift()
         const ref = await commandRequirementRef(local, actorId, agent, explicit)
-        const scopeText = parts.shift() ?? ''
+        const scopeText = (parts.shift() ?? '').toLowerCase()
         const inScope = ['in', '纳入'].includes(scopeText)
           ? true
           : ['out', '移出'].includes(scopeText)
@@ -223,15 +242,19 @@ export const COMMANDS = [
         return { kind: 'success', text: `已把 ${result.requirement.code} ${result.requirement.inScope ? '纳入本期范围' : '移出本期范围（暂缓）'}。` }
       }
       if (action === 'release') {
-        const sub = parts.shift() ?? ''
-        if (!['freeze', 'unfreeze', 'release'].includes(sub)) {
-          return { kind: 'error', text: '用法：/lead-now release freeze|unfreeze|release [版本号]' }
+        let explicit = ''
+        if (parts.length > 0 && /^[A-Za-z]\d+-\d+$/.test(parts[0])) {
+          explicit = parts.shift()
         }
-        const ref = await commandRequirementRef(local, actorId, agent, '')
+        const sub = parts.shift() ?? ''
+        if (!['freeze', 'unfreeze', 'release', 'complete', 'cancel'].includes(sub)) {
+          return { kind: 'error', text: '用法：/lead-now release [需求编号] freeze|unfreeze|release|complete|cancel [版本号]' }
+        }
+        const ref = await commandRequirementRef(local, actorId, agent, explicit)
         const result = await serverAs(actorId, `/requirements/${encodeURIComponent(ref)}/${sub}`, 'POST', {
           version: parts.join(' '),
         })
-        return { kind: 'success', text: `已执行 ${sub}，${result.requirement.code} 当前状态 ${statusLabel(result.requirement.status)}。` }
+        return { kind: 'success', text: `已执行${actionLabel(sub)}，${result.requirement.code} 当前状态 ${statusLabel(result.requirement.status)}。` }
       }
       if (action === 'status') {
         const { state, requirement } = await commandStateAndRequirement(local, actorId, agent, parts.shift() ?? '')
@@ -243,12 +266,13 @@ export const COMMANDS = [
 ]
 
 // 认领/改工期命令的尾巴：人天优先，其次是 YYYY-MM-DD 结束日期。
-function commandPlanArgs(parts) {
+export function commandPlanArgs(parts) {
   const plan = {}
   for (const token of parts) {
     if (/^\d+(?:\.\d+)?$/.test(token)) plan.estimateDays = Number(token)
     else if (/^\d{4}-\d{2}-\d{2}$/.test(token)) plan.endDate = token
-    else if (token === 'clear') plan.clearEstimate = true
+    else if (token.toLowerCase() === 'clear') plan.clearEstimate = true
+    else throw httpError(400, `无法识别的工期参数「${token}」：请填数字（人天）、YYYY-MM-DD 日期或 clear`)
   }
   return plan
 }
@@ -272,17 +296,37 @@ export function commandStatusText(state, requirement) {
     + `会话 ${requirement.sessions.length} 个。`
 }
 
+export async function authorizeCommandExecution(local, definition, invocation) {
+  const actorId = actorIdFromExec(local, { agent: invocation?.agent })
+  let actorRoles = workbenchRolesForUser(actorId)
+  if (actorRoles.length === 0) {
+    const state = await stateFor(actorId)
+    if (state?.currentUser) {
+      recordWorkbenchUserRole(state.currentUser)
+      actorRoles = workbenchRolesForUser(actorId)
+    }
+  }
+  if (!actorRoles.some(role => roleCanUse(role, definition.roles))) {
+    throw httpError(403, `当前身份没有 /${definition.name}，请先切换到对应身份。`)
+  }
+  return actorId
+}
+
 export function registerCommands(ctx, local) {
   ctx.inject(['commands'], (sub) => {
     let disposers = []
+    let registeredKey = null
     const sync = () => {
+      const roles = activeWorkbenchRoles(local)
+      const desired = COMMANDS.filter(definition => roles.some(role => roleCanUse(role, definition.roles)))
+      const nextKey = desired.map(definition => definition.name).join(',')
+      if (nextKey === registeredKey) return
       for (const dispose of disposers) {
         try { dispose() } catch { /* 已卸载 */ }
       }
       disposers = []
-      const role = currentWorkbenchRole(local)
-      for (const definition of COMMANDS) {
-        if (!roleCanUse(role, definition.roles)) continue
+      registeredKey = nextKey
+      for (const definition of desired) {
         try {
           disposers.push(sub.commands.register({
             name: definition.name,
@@ -290,10 +334,8 @@ export function registerCommands(ctx, local) {
             input: { hint: definition.hint },
             handler: async (invocation) => {
               try {
-                // 命令面板可能停留在旧身份上：执行前再按当前身份挡一次。
-                if (!roleCanUse(currentWorkbenchRole(local), definition.roles)) {
-                  return { kind: 'error', text: `当前身份没有 /${definition.name}，请先切换到对应身份。` }
-                }
+                // 多用户并发下必须按会话真实绑定的用户角色鉴权，不读全局单例角色。
+                await authorizeCommandExecution(local, definition, invocation)
                 return await definition.run(local, invocation)
               } catch (reason) {
                 return { kind: 'error', text: reason instanceof Error ? reason.message : String(reason) }
@@ -308,7 +350,14 @@ export function registerCommands(ctx, local) {
     sync()
     const offRoleChange = onWorkbenchRoleChange(sync)
     if (typeof sub.effect === 'function') {
-      sub.effect(() => offRoleChange, 'dsh-workbench: 身份变化时切换斜杠命令')
+      sub.effect(() => () => {
+        offRoleChange()
+        for (const dispose of disposers) {
+          try { dispose() } catch { /* 已卸载 */ }
+        }
+        disposers = []
+        registeredKey = null
+      }, 'dsh-workbench: 身份变化时切换斜杠命令')
     }
   })
 }

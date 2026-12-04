@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { httpError } from './util.js'
-import { slugTitle, refreshLocal, saveLocal, localUser, baseDirFor, isInside, assertNoSymlinkBetween, assertLocalFolderInside, safeSegment, ensureRequirementFolder, PROTOTYPE_DIR, listHtmlFiles, listDesignFiles, listPrototypeFiles, listDesignSupportFiles } from './local.js'
+import { httpError, escapeHtml } from './util.js'
+import { slugTitle, refreshLocal, saveLocal, withLocalLockAsync, localUser, baseDirFor, isInside, assertNoSymlinkBetween, assertLocalFolderInside, safeSegment, ensureRequirementFolder, invalidateDirScanCache, PROTOTYPE_DIR, listHtmlFiles, listDesignFiles, listPrototypeFiles, listDesignSupportFiles } from './local.js'
 import { SYNC_INTERVAL_MS, lastSyncAt, serverState, serverJson, serverAs, previewAssetCache, capMap, LAST_SYNC_MAX, PREVIEW_ASSET_CACHE_MAX } from './server.js'
 import { iterationOf, folderPathFor, findMappedRecord, findSessionOwner } from './state.js'
 
@@ -30,20 +30,38 @@ export async function syncWorkspaceFiles(userId, data, local, force = false) {
   if (!force && Date.now() - last < SYNC_INTERVAL_MS) return false
   lastSyncAt.set(userId, Date.now())
   capMap(lastSyncAt, LAST_SYNC_MAX)
-  const localState = localUser(local, userId)
-  const baseDir = baseDirFor(local, userId)
+  // 浅克隆 data 与 requirements[].artifacts，防止后台同步原地篡改共享 stateCache 对象。
+  const snapshotCopy = data && typeof data === 'object'
+    ? {
+        ...data,
+        requirements: (Array.isArray(data.requirements) ? data.requirements : []).map(item => ({
+          ...item,
+          artifacts: Array.isArray(item.artifacts) ? [...item.artifacts] : [],
+        })),
+      }
+    : data
+  refreshLocal(local)
+  const workingState = structuredClone(localUser(local, userId))
+  const workingLocal = { ...local, users: { ...local.users, [userId]: workingState } }
+  const baseDir = baseDirFor(workingLocal, userId)
   // 同步失败不影响工作台本身：卡片仍可从服务端附件预览。
   let wrote = false
-  for (const step of [syncOwnPrototypes, mirrorPrototypesForUser, syncOwnTestReports]) {
-    const result = await step(userId, data, local, localState, baseDir).catch((reason) => {
-      console.warn('[dsh-workbench] workspace file sync failed', reason)
-      return false
-    })
-    if (result === true) wrote = true
+  const logSyncFail = (name) => (reason) => {
+    console.warn(`[dsh-workbench] workspace file sync (${name}) failed`, reason)
+    return false
   }
-  // 原型 / 测试报告的水位由各自的同步函数保存；镜像记录是在这里写的，写完落盘，
-  // 重启后才能接着上次的位置继续。
-  if (wrote) saveLocal(local)
+  if (await syncOwnPrototypes(userId, snapshotCopy, workingLocal, workingState, baseDir, { skipSave: true }).catch(logSyncFail('syncOwnPrototypes')) === true) wrote = true
+  if (await mirrorPrototypesForUser(userId, snapshotCopy, workingLocal, workingState, baseDir).catch(logSyncFail('mirrorPrototypesForUser')) === true) wrote = true
+  if (await syncOwnTestReports(userId, snapshotCopy, workingLocal, workingState, baseDir, { skipSave: true }).catch(logSyncFail('syncOwnTestReports')) === true) wrote = true
+  if (wrote) {
+    await withLocalLockAsync(local, (freshLocal) => {
+      const freshUser = localUser(freshLocal, userId)
+      freshUser.prototypeSync = workingState.prototypeSync
+      freshUser.prototypeMirror = workingState.prototypeMirror
+      freshUser.testSync = workingState.testSync
+    })
+    invalidateDirScanCache()
+  }
   return true
 }
 
@@ -216,12 +234,16 @@ export async function inlinePreviewAssets(html, artifact, token, requirementId) 
     const href = /\bhref\s*=\s*["']([^"']+)["']/i.exec(tag)?.[1] || ''
     const ref = previewAssetRef(dir, href)
     if (ref === '' || !contents.has(ref)) return tag
-    return `<style data-preview-asset="${ref.replace(/"/g, '&quot;')}">\n${contents.get(ref)}\n</style>`
+    const safeCss = String(contents.get(ref)).replace(/<\/style/gi, '<\\/style')
+    return `<style data-preview-asset="${escapeHtml(ref)}">\n${safeCss}\n</style>`
   })
   out = out.replace(/<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>\s*<\/script>/gi, (tag, src) => {
     const ref = previewAssetRef(dir, src)
     if (ref === '' || !contents.has(ref)) return tag
-    return `<script>\n${contents.get(ref)}\n</script>`
+    const safeJs = String(contents.get(ref))
+      .replace(/<\/script/gi, '<\\/script')
+      .replace(/<!--/g, '<\\!--')
+    return `<script>\n${safeJs}\n</script>`
   })
   return out
 }
@@ -254,7 +276,7 @@ export function sendDesignPreview(res, buffer, name, declaredType) {
   if (/text\/html|text\/css|javascript|image\/svg/i.test(type)) {
     // 原型是别人写的 HTML：放进沙箱源里跑，拿不到工作台会话，也不许加载外部资源、
     // 提交表单或借 base 标签改解析地址。
-    res.setHeader('content-security-policy', "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; object-src 'none'")
+    res.setHeader('content-security-policy', "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; object-src 'none'")
   }
   res.end(buffer)
 }
@@ -316,7 +338,7 @@ export const DESIGN_UPLOAD_TYPES = {
 // 交付设计前的统一准备：扫描设计文件与支持文件、上传成附件，并带上此前已上传
 // 但还没归入任何设计版本的设计附件。工具（workbench_deliver_design）和
 // 斜杠命令（/design-now deliver）都走这里，两边交付的结果才一致。
-export async function prepareDesignDelivery(local, actorId, state, requirement, folder, requestedFiles) {
+export async function prepareDesignDelivery(local, actorId, state, requirement, folder, requestedFiles, options = {}) {
   const baseDir = baseDirFor(local, actorId)
   let files = Array.isArray(requestedFiles) ? requestedFiles.filter(file => typeof file === 'string') : []
   if (files.length === 0) {
@@ -330,6 +352,7 @@ export async function prepareDesignDelivery(local, actorId, state, requirement, 
     baseDir,
     requirement.id,
     [...new Set([...files, ...supportFiles])],
+    options,
   )
   // 交付前已经上传、但还没归入任何设计版本的设计附件（例如预览图），
   // 默认一并纳入本次交付，避免它们散落在团队文件里。
@@ -350,7 +373,7 @@ export async function prepareDesignDelivery(local, actorId, state, requirement, 
       const reasons = upload.warnings.filter(text => missing.some(file => text.startsWith(`${file}：`)))
       throw httpError(
         400,
-        `设计文件没有附上：${missing.join('、')}。文件路径要相对需求文件夹（例如 design/01-xxx.html），改对后重新交付。`
+        `设计文件没有附上：${missing.join('、')}。文件路径要相对需求文件夹（例如 design/首页概览.html），改对后重新交付。`
         + (reasons.length > 0 ? `原因：${reasons.join('；')}` : ''),
       )
     }
@@ -358,7 +381,7 @@ export async function prepareDesignDelivery(local, actorId, state, requirement, 
   return { files, upload, pendingArtifactIds }
 }
 
-export async function uploadDesignArtifacts(userId, folder, baseDir, requirementId, files) {
+export async function uploadDesignArtifacts(userId, folder, baseDir, requirementId, files, options = {}) {
   const artifactIds = []
   // 实际上传成功的真实路径：交付时要拿它核对显式给出的文件是不是都附上了。
   const uploadedPaths = []
@@ -393,12 +416,16 @@ export async function uploadDesignArtifacts(userId, folder, baseDir, requirement
       if (!stat.isFile()) throw new Error('不是普通文件')
       if (stat.size > DESIGN_UPLOAD_MAX_BYTES) throw new Error('文件超过 1.5 MB')
       const content = fs.readFileSync(real, 'utf8')
-      const result = await serverAs(userId, `/requirements/${encodeURIComponent(requirementId)}/artifacts`, 'POST', {
+      const artifactRoute = `/requirements/${encodeURIComponent(requirementId)}/artifacts`
+      const artifactBody = {
         name: path.relative(realFolder, real).split(path.sep).join('/'),
         contentType,
         content,
         kind: 'design',
-      })
+      }
+      const result = options.token
+        ? await serverJson(artifactRoute, { method: 'POST', token: options.token, body: artifactBody })
+        : await serverAs(userId, artifactRoute, 'POST', artifactBody)
       if (result?.artifact?.id) return { id: result.artifact.id, path: real }
       return null
     } catch (reason) {
@@ -491,7 +518,7 @@ export async function uploadPrototypeArtifacts(userId, folder, baseDir, requirem
 }
 
 // 只有需求的产品负责人本机有原型文件；其他人的 /state 不该触发上传。
-export async function syncOwnPrototypes(userId, data, local, localState, baseDir) {
+export async function syncOwnPrototypes(userId, data, local, localState, baseDir, options = {}) {
   const requirements = Array.isArray(data.requirements) ? data.requirements : []
   if (localState.prototypeSync === undefined || localState.prototypeSync === null) localState.prototypeSync = {}
   let dirty = false
@@ -567,7 +594,8 @@ export async function syncOwnPrototypes(userId, data, local, localState, baseDir
     localState.prototypeSync[requirement.id] = sync
     dirty = true
   }
-  if (dirty) saveLocal(local)
+  if (dirty && !options.skipSave) saveLocal(local)
+  return dirty
 }
 
 // 提交时把当前原型固化成版本：先同步产品本机的 prototype/，再把每个屏的
@@ -650,7 +678,7 @@ export async function uploadTestReportArtifacts(userId, folder, baseDir, require
   return { uploaded, failed, warnings }
 }
 
-export async function syncOwnTestReports(userId, data, local, localState, baseDir) {
+export async function syncOwnTestReports(userId, data, local, localState, baseDir, options = {}) {
   const requirements = Array.isArray(data.requirements) ? data.requirements : []
   if (localState.testSync === undefined || localState.testSync === null) localState.testSync = {}
   let dirty = false
@@ -696,13 +724,19 @@ export async function syncOwnTestReports(userId, data, local, localState, baseDi
     localState.testSync[requirement.id] = sync
     dirty = true
   }
-  if (dirty) saveLocal(local)
+  if (dirty && !options.skipSave) saveLocal(local)
+  return dirty
 }
 
 // 非产品角色从服务端取最新原型附件，落到自己的 prototype/ 目录，需求页画布和
 // 卡片都按本机文件工作。只写缺失或大小不同的文件，不删多余文件。
 // 返回这次是否往本机写了文件；调用方据此决定要不要保存本机状态。
-export async function mirrorPrototypesForUser(userId, data, localState, baseDir) {
+export async function mirrorPrototypesForUser(userId, data, _local, localState, baseDir) {
+  // 兼容旧的 4 参直接调用 (userId, data, localState, baseDir)
+  if (baseDir === undefined && typeof localState === 'string') {
+    baseDir = localState
+    localState = _local
+  }
   const requirements = Array.isArray(data.requirements) ? data.requirements : []
   let wrote = false
   for (const requirement of requirements) {
@@ -716,7 +750,14 @@ export async function mirrorPrototypesForUser(userId, data, localState, baseDir)
       && path.posix.basename(artifact.name) !== '')
     if (artifacts.length === 0) continue
     let folder = ''
-    try { folder = folderPathFor(localState, baseDir, data, requirement) } catch { continue }
+    try {
+      folder = folderPathFor(localState, baseDir, data, requirement)
+    } catch (reason) {
+      if (!Number.isInteger(reason?.status)) {
+        console.warn('[dsh-workbench] mirrorPrototypesForUser folderPathFor failed', reason)
+      }
+      continue
+    }
     if (folder === '') continue
     const latest = new Map()
     for (const artifact of artifacts) latest.set(path.posix.basename(artifact.name), artifact)

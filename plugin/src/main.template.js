@@ -130,6 +130,7 @@ window.__ModuleLoader__.load({
         seq: ++commandToastSeq,
         kind: next.kind || 'info',
         name: next.name || '',
+        command: next.command === true,
         text: next.text || '',
         detail: next.detail || '',
       }
@@ -230,6 +231,8 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------------
 
     let modalSeq = 0
+    const modalStack = []
+    let bodyOverflowBeforeModals = ''
 
     function useModalBehavior(onClose, canClose = true) {
       const dialogRef = useRef(null)
@@ -242,6 +245,12 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         const dialog = dialogRef.current
         if (dialog === null) return undefined
+        const token = { id: ++modalSeq, closeRef, canCloseRef }
+        modalStack.push(token)
+        if (modalStack.length === 1) {
+          bodyOverflowBeforeModals = document.body.style.overflow
+          document.body.style.overflow = 'hidden'
+        }
         const previous = document.activeElement
         const focusables = () => Array.from(dialog.querySelectorAll(
           'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
@@ -252,6 +261,7 @@ window.__ModuleLoader__.load({
           target.focus()
         }, 0)
         const onKeyDown = (event) => {
+          if (modalStack[modalStack.length - 1] !== token) return
           if (event.key === 'Escape') {
             if (canCloseRef.current) {
               event.preventDefault()
@@ -278,12 +288,14 @@ window.__ModuleLoader__.load({
           }
         }
         document.addEventListener('keydown', onKeyDown, true)
-        const previousOverflow = document.body.style.overflow
-        document.body.style.overflow = 'hidden'
         return () => {
           clearTimeout(focusTimer)
           document.removeEventListener('keydown', onKeyDown, true)
-          document.body.style.overflow = previousOverflow
+          const idx = modalStack.indexOf(token)
+          if (idx >= 0) modalStack.splice(idx, 1)
+          if (modalStack.length === 0) {
+            document.body.style.overflow = bodyOverflowBeforeModals
+          }
           if (previous && typeof previous.focus === 'function' && document.contains(previous)) previous.focus()
         }
       }, [])
@@ -343,9 +355,40 @@ window.__ModuleLoader__.load({
     }
 
 /*__PAGES__*/
+    class ErrorBoundary extends react.Component {
+      constructor(props) {
+        super(props)
+        this.state = { error: null }
+      }
+      static getDerivedStateFromError(error) {
+        return { error }
+      }
+      componentDidCatch(error, info) {
+        console.error(`[dsh-workbench] ${this.props.label || '视图'} 渲染异常`, error, info)
+      }
+      render() {
+        if (this.state.error !== null) {
+          return h('div', { className: 'dsh-wb-design', style: { padding: '24px' } },
+            h('div', { className: 'dsh-wb-dialog', style: { maxWidth: '460px', margin: '0 auto' } },
+              h('h2', null, `${this.props.label || '页面'}加载出错`),
+              h('p', { className: 'dsh-wb-note' }, this.state.error?.message || '发生未知渲染错误'),
+              h('div', { className: 'dsh-wb-dialog-actions' },
+                h('button', {
+                  className: 'dsh-wb-btn dsh-wb-btn--primary',
+                  type: 'button',
+                  onClick: () => this.setState({ error: null }),
+                }, '重试'),
+              ),
+            ),
+          )
+        }
+        return this.props.children
+      }
+    }
+
     function MainPage({ ctx }) {
       const kit = react.useContext(SlotKit)
-      return h(WorkbenchGate, { ctx, kit })
+      return h(ErrorBoundary, { label: '工作台' }, h(WorkbenchGate, { ctx, kit }))
     }
 
     // 「一个需求 × 一个人 = 一个会话」：优先取本人名下、与当前角色匹配的会话，
@@ -483,8 +526,8 @@ window.__ModuleLoader__.load({
       ctx.on('command/executed', (_sessionId, commandName, result) => {
         if (typeof commandName !== 'string' || !commandName.startsWith('wb-')) return
         publishCommandToast({
-          seq: ++commandToastSeq,
           name: commandName,
+          command: true,
           kind: result?.kind === 'error' ? 'error' : 'success',
           text: typeof result?.text === 'string' ? result.text : '',
         })

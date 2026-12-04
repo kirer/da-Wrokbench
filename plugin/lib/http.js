@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import crypto from 'node:crypto'
 import { AUTH_COOKIE, IS_PRODUCTION } from './config.js'
 import { httpError, escapeHtml } from './util.js'
-import { defaultBaseDir, saveLocal, localUser, baseDirFor } from './local.js'
+import { defaultBaseDir, saveLocal, localUser, baseDirFor, perUserBaseDir } from './local.js'
 import { serverRaw } from './server.js'
 
 // ---------------------------------------------------------------------------
@@ -47,6 +47,20 @@ export function verifyPreviewTicket(ticket) {
     return null
   }
   return entry
+}
+
+export function revokePreviewTicketsForUser(userId) {
+  if (typeof userId !== 'string' || userId === '') return
+  for (const [ticket, entry] of previewTickets.entries()) {
+    if (entry?.userId === userId) previewTickets.delete(ticket)
+  }
+}
+
+export function revokePreviewTicketsForToken(token) {
+  if (typeof token !== 'string' || token === '') return
+  for (const [ticket, entry] of previewTickets.entries()) {
+    if (entry?.token === token) previewTickets.delete(ticket)
+  }
 }
 
 export function parseCookies(req) {
@@ -98,8 +112,22 @@ export function json(res, status, body) {
 
 export const MAX_JSON_BYTES = 8 * 1024 * 1024
 
+export function assertJsonContentType(req) {
+  const raw = String(req.headers['content-type'] ?? '')
+  const mediaType = raw.split(';')[0].trim().toLowerCase()
+  if (mediaType !== 'application/json') {
+    throw httpError(415, '写请求必须使用 Content-Type: application/json')
+  }
+}
+
 export function readJson(req) {
   return new Promise((resolve, reject) => {
+    try {
+      assertJsonContentType(req)
+    } catch (reason) {
+      req.resume()
+      return reject(reason)
+    }
     const declared = Number(req.headers['content-length'])
     if (Number.isFinite(declared) && declared > MAX_JSON_BYTES) {
       req.resume()
@@ -144,7 +172,9 @@ export const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::
 export function trustedHostname(rawHost) {
   // Host 头是客户端可控的：不要用它推导同源目标或 OAuth 回调地址。
   // DSH host 只在本机回环上提供服务；需要额外主机名时显式配置白名单。
-  const host = String(rawHost ?? '').split(',')[0].trim()
+  const raw = String(rawHost ?? '')
+  if (raw.includes(',')) return null
+  const host = raw.trim()
   if (host === '' || /[\s/@\\]/.test(host) || host.includes('://')) return null
   let hostname = ''
   try {
@@ -165,12 +195,21 @@ export function requestOrigin(req) {
   // 反代部署必须显式设置 WORKBENCH_PUBLIC_URL；不要根据客户端可伪造的
   // X-Forwarded-* 推导同源判断和 OAuth 回调地址。
   if (typeof process.env.WORKBENCH_PUBLIC_URL === 'string' && process.env.WORKBENCH_PUBLIC_URL.trim() !== '') {
-    try { return new URL(process.env.WORKBENCH_PUBLIC_URL).origin } catch { /* fall through */ }
+    let parsed
+    try {
+      parsed = new URL(process.env.WORKBENCH_PUBLIC_URL.trim())
+    } catch {
+      throw httpError(500, 'WORKBENCH_PUBLIC_URL 配置不合法')
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw httpError(500, 'WORKBENCH_PUBLIC_URL 配置不合法')
+    }
+    return parsed.origin
   }
   const host = trustedHostname(req.headers.host)
   if (host === null) throw httpError(403, 'Host 不受信任，请通过 127.0.0.1/localhost 访问工作台')
   const proto = req.socket && req.socket.encrypted ? 'https' : 'http'
-  return `${proto}://${host}`
+  return new URL(`${proto}://${host}`).origin
 }
 
 export function redirect(res, location) {
@@ -188,32 +227,44 @@ export function htmlPage(res, status, title, detail) {
 }
 
 // 浏览器写请求必须是同源。SameSite=Lax 已经挡住大部分 CSRF；这里再加一层
-// Origin / Sec-Fetch-Site 校验，避免反向代理或旧浏览器上的边界情况。
+// Origin / Sec-Fetch-Site / Content-Type 校验，避免简单请求、非 HTTP 协议与桌面头伪造。
 export function assertSameOrigin(req) {
-  const method = req.method || 'GET'
+  const method = String(req.method || 'GET').toUpperCase()
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return
-  const origin = req.headers.origin
   // 无论 Origin 是什么都先校验 Host：避免 DNS rebinding 把恶意域名解析到
   // 127.0.0.1，再借“看起来同源”的 Host 写入本机会话/文件夹映射。
   const expectedOrigin = requestOrigin(req)
-  // 桌面端 DSH 的渲染层跑在 dsh-app://app 自定义协议下（见 dsh-desktop 主进程），
-  // 同源 fetch 的 Origin 是 "dsh-app://app"，也可能是字面量 "null"。这些都不是跨站，
-  // 放行；只对真正的 http(s) 跨站 Origin 做比对拒绝。下面的 Sec-Fetch-Site 仍会挡住
-  // 明确的跨站写请求（cross-site）。
-  if (typeof origin === 'string' && /^https?:\/\//i.test(origin)) {
-    if (origin !== expectedOrigin) {
-      throw httpError(403, '跨站写请求已被拒绝')
-    }
-  }
-  // Origin: "null" 不只来自桌面端，沙箱 iframe、file:// 页面也会发它。只有
-  // 同时没有 Referer 和 Sec-Fetch-* 时才按桌面端放行（桌面壳转发时会剥掉这些头）。
-  if (origin === 'null' && (!isDesktopClient(req) || req.headers['sec-fetch-site'] !== undefined)) {
-    throw httpError(403, '跨站写请求已被拒绝')
+  if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
+    assertJsonContentType(req)
   }
   const site = req.headers['sec-fetch-site']
   if (typeof site === 'string' && site !== '' && site !== 'same-origin' && site !== 'none') {
     throw httpError(403, '跨站写请求已被拒绝')
   }
+  const origin = req.headers.origin
+  if (typeof origin === 'string' && origin !== '') {
+    if (origin === 'dsh-app://app' && isDesktopClient(req)) return
+    if (!/^https?:\/\//i.test(origin)) {
+      throw httpError(403, '跨站写请求已被拒绝')
+    }
+    let normalizedOrigin = ''
+    try {
+      normalizedOrigin = new URL(origin).origin
+    } catch {
+      throw httpError(403, '跨站写请求已被拒绝')
+    }
+    if (normalizedOrigin !== expectedOrigin) {
+      throw httpError(403, '跨站写请求已被拒绝')
+    }
+    return
+  }
+  // Origin 缺失时：仅放行有效桌面端请求（含令牌或回环裸桌面请求）、Sec-Fetch-Site: same-origin、
+  // 或无 Cookie 的本机脚本请求；带 Cookie 的非桌面请求且无 Sec-Fetch-Site: same-origin 一律拒绝。
+  if (isDesktopClient(req)) return
+  if (site === 'same-origin') return
+  const hasCookie = typeof req.headers.cookie === 'string' && req.headers.cookie.trim() !== ''
+  if (!hasCookie) return
+  throw httpError(403, '跨站写请求已被拒绝')
 }
 
 export function safeReturnTo(req, raw) {
@@ -303,7 +354,7 @@ export async function sessionFromRequest(req, local) {
   if (!localState.topLevelFolder) {
     // 登录校验不应因为磁盘/权限问题整体失败；目录在真正创建需求时再确保存在。
     try {
-      const base = defaultBaseDir()
+      const base = perUserBaseDir(user.id)
       fs.mkdirSync(base, { recursive: true })
       localState.topLevelFolder = base
       saveLocal(local)
@@ -344,16 +395,42 @@ export function remoteAllowedRoute(route) {
     || route.startsWith('/auth/dingtalk/')
 }
 
+export function desktopTokenFromEnv() {
+  return String(process.env.WORKBENCH_DESKTOP_TOKEN ?? '').trim()
+}
+
+function timingSafeEqualText(a, b) {
+  const left = Buffer.from(a, 'utf8')
+  const right = Buffer.from(b, 'utf8')
+  if (left.length !== right.length) return false
+  return crypto.timingSafeEqual(left, right)
+}
+
+export function hasValidDesktopToken(req) {
+  const expected = desktopTokenFromEnv()
+  if (expected === '') return false
+  const raw = req.headers['x-dsh-desktop-token']
+  const provided = typeof raw === 'string' ? raw.trim() : ''
+  if (provided === '') return false
+  return timingSafeEqualText(provided, expected)
+}
+
 export function isDesktopClient(req) {
+  if (desktopTokenFromEnv() !== '') {
+    return hasValidDesktopToken(req)
+  }
+  if (!isLoopbackRequest(req)) return false
   const origin = req.headers.origin
-  const referer = String(req.headers.referer || '')
-  // 桌面壳把 dsh-app://app 的请求代理到本地 host 时会删掉 Origin 和
-  // Sec-Fetch-Site（见 dsh-desktop 的 forwardWebRequest），页面又带
-  // Referrer-Policy: no-referrer，所以桌面请求到这里三个头都没有。
-  // 浏览器同源 POST 一定会带 Origin，因此“没有 Origin”就是桌面端。
-  // 生产环境走钉钉登录，/auth/mock 不可用，不受这条规则影响。
-  if (origin === undefined || origin === '') return true
-  return origin === 'dsh-app://app' || origin === 'null' || referer.startsWith('dsh-app://')
+  const originAllowed = origin === undefined || origin === '' || origin === 'dsh-app://app'
+  if (!originAllowed) return false
+  const referer = String(req.headers.referer || '').trim()
+  if (referer !== '') return false
+  // 桌面壳（dsh-desktop 的 forwardWebRequest）转发时只剥掉 host/origin/cookie/sec-fetch-site，
+  // sec-fetch-mode / sec-fetch-dest 会原样透传。所以这里只能以 sec-fetch-site 判断浏览器来源，
+  // 不能因为存在其它 sec-fetch-* 头就把桌面端请求判成浏览器。
+  const site = req.headers['sec-fetch-site']
+  if (typeof site === 'string' && site !== '' && site !== 'same-origin' && site !== 'none') return false
+  return true
 }
 
 export function issueAuthCookie(req, res, payload) {

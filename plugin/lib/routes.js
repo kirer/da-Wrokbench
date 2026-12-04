@@ -1,47 +1,70 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import os from 'node:os'
 import crypto from 'node:crypto'
 import { Readable } from 'node:stream'
 import { API_PREFIX, AUTH_COOKIE, AUTH_STATE_COOKIE, IS_PRODUCTION, ALLOW_REMOTE_BFF } from './config.js'
 import { greetingMessageText } from './greeting.js'
 import { httpError } from './util.js'
-import { defaultBaseDir, refreshLocal, saveLocal, localUser, baseDirFor, ensureBaseDir, isInside, assertNoSymlinkBetween, assertLocalFolderInside, safeSegment, resolveAndCreateTopFolder, ensureRequirementFolder, PROTOTYPE_DIR, DESIGN_DIR, BLANK_CANVAS_NAME, BLANK_CANVAS_HTML, BLANK_DESIGN_HTML, listDesignFiles, removeLocalDesignFiles, listDesignSupportFiles, attachWorkingFolders, unsafeBaseDirReason } from './local.js'
-import { serverState, serverRaw, serverJson, serverAs, authConfig, withoutLocalPaths, serverStream } from './server.js'
-import { PREVIEW_TICKET_TTL_MS, mintPreviewTicket, verifyPreviewTicket, parseCookies, serializeCookie, appendCookie, json, readJson, requestOrigin, redirect, htmlPage, assertSameOrigin, safeReturnTo, tokenFromRequest, authSessionCache, invalidateAuthSessionsForUser, isBinaryBuffer, sessionFromRequest, isLoopbackRequest, remoteAllowedRoute, issueAuthCookie } from './http.js'
-import { folderPathFor, decorateRequirement, decorateState, findMappedRecord, findSessionOwner, removeRequirementFolders, forgetRequirementLocalState, attachDesignScreens } from './state.js'
-import { syncWorkspaceFiles, requirementFolder, ensureRequirementFolderFor, DESIGN_PREVIEW_TYPES, inlinePreviewAssets, sendDesignPreview, codeBrowserDenied, CODE_PREVIEW_MAX_BYTES, uploadDesignArtifacts, PROTOTYPE_ARTIFACT_KIND } from './ops.js'
-import { noteActiveWorkbenchUser, syncPublishedSkills } from './skills.js'
+import { dshHome, defaultBaseDir, refreshLocal, withLocalLockAsync, localUser, baseDirFor, ensureBaseDir, normalizePathKey, isInside, assertNoSymlinkBetween, assertLocalFolderInside, safeSegment, validateTopFolder, resolveAndCreateTopFolder, ensureRequirementFolder, invalidateDirScanCache, PROTOTYPE_DIR, DESIGN_DIR, BLANK_CANVAS_NAME, BLANK_CANVAS_HTML, BLANK_DESIGN_HTML, removeLocalDesignFiles, attachWorkingFolders } from './local.js'
+import { serverState, serverRaw, serverJson, authConfig, withoutLocalPaths, serverStream, clearUserSyncThrottle } from './server.js'
+import { PREVIEW_TICKET_TTL_MS, mintPreviewTicket, verifyPreviewTicket, revokePreviewTicketsForUser, revokePreviewTicketsForToken, parseCookies, serializeCookie, appendCookie, json, readJson, requestOrigin, redirect, htmlPage, assertSameOrigin, safeReturnTo, tokenFromRequest, authSessionCache, invalidateAuthSessionsForUser, isBinaryBuffer, sessionFromRequest, isLoopbackRequest, remoteAllowedRoute, issueAuthCookie } from './http.js'
+import { folderPathFor, decorateRequirement, decorateState, findMappedRecord, findSessionOwner, removeRequirementFolders, forgetRequirementLocalState } from './state.js'
+import { syncWorkspaceFiles, ensureRequirementFolderFor, DESIGN_PREVIEW_TYPES, inlinePreviewAssets, sendDesignPreview, codeBrowserDenied, CODE_PREVIEW_MAX_BYTES, prepareDesignDelivery, PROTOTYPE_ARTIFACT_KIND } from './ops.js'
+import { noteActiveWorkbenchUser, syncPublishedSkills, invalidatePublishedSkillsCache } from './skills.js'
 
-// 版本快照目录（~/.dsh/cache/dsh-workbench/versions/）会随每次预览不断增长，
-// 之前只在覆盖同一版本时清理，从不清已删除/长期未访问的目录。这里按小时节流地
-// 清掉超过 7 天没碰过的快照，并回收变空的需求目录。
+export function publicErrorMessage(reason, fallback) {
+  if (Number.isInteger(reason?.status)) {
+    return reason instanceof Error ? reason.message : String(reason)
+  }
+  return fallback
+}
+
+export function versionsCacheRoot() {
+  return path.join(dshHome(), 'cache', 'dsh-workbench', 'versions')
+}
+
+const materializeInFlight = new Map()
+
+// 版本快照目录（$DSH_HOME/cache/dsh-workbench/versions/<userId>/...）会随每次预览不断增长，
+// 这里按小时节流地清掉超过 7 天没碰过的快照，并回收变空的目录。
 let lastVersionsPruneAt = 0
 function pruneVersionsCache(maxAgeMs = 7 * 24 * 3600 * 1000) {
   const now = Date.now()
   if (now - lastVersionsPruneAt < 60 * 60 * 1000) return
   lastVersionsPruneAt = now
-  const root = path.join(os.homedir(), '.dsh', 'cache', 'dsh-workbench', 'versions')
-  let entries
-  try { entries = fs.readdirSync(root, { withFileTypes: true }) } catch { return }
-  for (const reqDir of entries) {
-    if (!reqDir.isDirectory()) continue
-    const reqPath = path.join(root, reqDir.name)
-    let sub
-    try { sub = fs.readdirSync(reqPath, { withFileTypes: true }) } catch { continue }
-    let remaining = 0
-    for (const item of sub) {
-      if (!item.isDirectory()) continue
-      const itemPath = path.join(reqPath, item.name)
-      try {
-        if (now - fs.statSync(itemPath).mtimeMs > maxAgeMs) {
-          fs.rmSync(itemPath, { recursive: true, force: true })
-          continue
-        }
-      } catch { /* 单个目录异常不影响其它 */ }
-      remaining += 1
+  const root = versionsCacheRoot()
+  let userDirs
+  try { userDirs = fs.readdirSync(root, { withFileTypes: true }) } catch { return }
+  for (const userDir of userDirs) {
+    if (!userDir.isDirectory()) continue
+    const userPath = path.join(root, userDir.name)
+    let reqDirs
+    try { reqDirs = fs.readdirSync(userPath, { withFileTypes: true }) } catch { continue }
+    let remainingReqs = 0
+    for (const reqDir of reqDirs) {
+      if (!reqDir.isDirectory()) continue
+      const reqPath = path.join(userPath, reqDir.name)
+      let sub
+      try { sub = fs.readdirSync(reqPath, { withFileTypes: true }) } catch { continue }
+      let remaining = 0
+      for (const item of sub) {
+        if (!item.isDirectory()) continue
+        const itemPath = path.join(reqPath, item.name)
+        try {
+          if (now - fs.statSync(itemPath).mtimeMs > maxAgeMs) {
+            fs.rmSync(itemPath, { recursive: true, force: true })
+            continue
+          }
+        } catch { /* 单个目录异常不影响其它 */ }
+        remaining += 1
+      }
+      if (remaining === 0) {
+        try { fs.rmdirSync(reqPath) } catch { /* 非空或已删除 */ }
+      } else {
+        remainingReqs += 1
+      }
     }
-    if (remaining === 0) { try { fs.rmdirSync(reqPath) } catch { /* 非空或已删除 */ } }
+    if (remainingReqs === 0) { try { fs.rmdirSync(userPath) } catch { /* 非空或已删除 */ } }
   }
 }
 
@@ -123,7 +146,12 @@ export function makeRoute(local, hostCtx = null) {
       if (req.method === 'POST' && route === '/auth/logout') {
         const token = tokenFromRequest(req)
         if (token !== '') {
+          const cachedUid = authSessionCache.get(token)?.payload?.user?.id
           authSessionCache.delete(token)
+          revokePreviewTicketsForToken(token)
+          if (typeof cachedUid === 'string' && cachedUid !== '') {
+            revokePreviewTicketsForUser(cachedUid)
+          }
           // 只清 Cookie 不吊销，等于让被复制的 token 在 TTL 内继续有效（默认 7 天）。
           // 服务端把 jti 记进吊销集合；这里失败也不阻塞登出，本地照常清凭证。
           try {
@@ -246,6 +274,13 @@ export function makeRoute(local, hostCtx = null) {
         if (relativePath === '' || path.isAbsolute(relativePath)) {
           return json(res, 400, { error: '缺少合法的文件路径' })
         }
+        if (codeBrowserDenied(relativePath)) {
+          return json(res, 404, { error: '这个路径不开放浏览' })
+        }
+        const previewSegments = relativePath.replace(/\\/g, '/').split('/').filter(s => s !== '' && s !== '.')
+        if (!['design', 'prototype', 'evidence'].includes(previewSegments[0] || '')) {
+          return json(res, 404, { error: '这个路径不开放浏览' })
+        }
         const stateData = await serverState(token)
         const baseRequirement = (stateData.requirements || []).find(item => item.id === requirementId)
         if (!baseRequirement) return json(res, 404, { error: '需求不存在或无权访问' })
@@ -263,7 +298,15 @@ export function makeRoute(local, hostCtx = null) {
           assertNoSymlinkBetween(folder, target)
           const real = fs.realpathSync(target)
           const realBase = fs.realpathSync(baseDir)
-          if (!isInside(realBase, real)) return json(res, 403, { error: '文件不在工作台目录内' })
+          const realFolder = fs.realpathSync(folder)
+          if (!isInside(realBase, real) || !isInside(realFolder, real)) {
+            return json(res, 403, { error: '文件不在需求目录内' })
+          }
+          const relReal = path.relative(realFolder, real).split(path.sep).join('/')
+          const relFirst = relReal.split('/')[0] || ''
+          if (codeBrowserDenied(relReal) || !['design', 'prototype', 'evidence'].includes(relFirst)) {
+            return json(res, 404, { error: '这个路径不开放浏览' })
+          }
           const stat = fs.statSync(real)
           if (!stat.isFile() || stat.size > 2 * 1024 * 1024) return json(res, 413, { error: '设计文件不存在或超过 2 MB' })
           const buffer = fs.readFileSync(real)
@@ -303,7 +346,10 @@ export function makeRoute(local, hostCtx = null) {
           assertNoSymlinkBetween(folder, target)
           const real = fs.realpathSync(target)
           const realBase = fs.realpathSync(baseDir)
-          if (!isInside(realBase, real)) return json(res, 403, { error: '路径不在工作台目录内' })
+          const realFolder = fs.realpathSync(folder)
+          if (!isInside(realBase, real) || !isInside(realFolder, real)) {
+            return json(res, 403, { error: '路径不在需求目录内' })
+          }
           if (route === '/requirement-file') {
             const stat = fs.statSync(real)
             if (!stat.isFile()) return json(res, 400, { error: '不是文件' })
@@ -326,15 +372,19 @@ export function makeRoute(local, hostCtx = null) {
             .filter(entry => !codeBrowserDenied(entry.name))
             .map((entry) => {
               const full = path.join(real, entry.name)
+              let dir = entry.isDirectory()
               let size = 0
               let updatedAt = ''
               try {
-                const item = fs.statSync(full)
+                const item = fs.lstatSync(full)
+                if (item.isSymbolicLink()) return null
+                dir = item.isDirectory()
                 size = item.size
                 updatedAt = item.mtime.toISOString()
-              } catch { /* 读不到大小就不显示 */ }
-              return { name: entry.name, dir: entry.isDirectory(), size, updatedAt }
+              } catch { return null }
+              return { name: entry.name, dir, size, updatedAt }
             })
+            .filter(Boolean)
             .sort((a, b) => (a.dir === b.dir ? a.name.localeCompare(b.name) : a.dir ? -1 : 1))
           const truncated = allEntries.length > 500
           const entries = truncated ? allEntries.slice(0, 500) : allEntries
@@ -358,20 +408,19 @@ export function makeRoute(local, hostCtx = null) {
         if (dshSessionId === '' || dshSessionId.length > 200) {
           return json(res, 400, { error: '缺少合法的会话 ID' })
         }
-        // 只接受已经绑定了工作台需求的 DSH 会话。否则知道别人某个会话 ID 就能
-        // 把它认到自己名下，之后该会话里的工具调用都以认领人身份执行。
-        const bound = Object.values(local.users || {}).some(user => (
-          typeof user?.dshSessions?.[dshSessionId] === 'string'
-        ))
-        if (!bound) {
-          return json(res, 404, { error: '这个会话还没有绑定工作台需求，不能认领' })
-        }
-        const owner = findSessionOwner(local, dshSessionId)
-        if (owner !== null && owner !== userId) {
-          return json(res, 403, { error: '这个会话已经属于其他工作台账号，不能切换身份' })
-        }
-        localUser(local, userId).sessionUsers[dshSessionId] = userId
-        saveLocal(local)
+        await withLocalLockAsync(local, (freshLocal) => {
+          const bound = Object.values(freshLocal.users || {}).some(user => (
+            typeof user?.dshSessions?.[dshSessionId] === 'string'
+          ))
+          if (!bound) {
+            throw httpError(404, '这个会话还没有绑定工作台需求，不能认领')
+          }
+          const owner = findSessionOwner(freshLocal, dshSessionId)
+          if (owner !== null && owner !== userId) {
+            throw httpError(403, '这个会话已经属于其他工作台账号，不能切换身份')
+          }
+          localUser(freshLocal, userId).sessionUsers[dshSessionId] = userId
+        })
         return json(res, 200, { ok: true, userId })
       }
 
@@ -432,18 +481,21 @@ export function makeRoute(local, hostCtx = null) {
           }
           const previousTurn = Number.isInteger(agent.phase.lastTurn) ? agent.phase.lastTurn : 0
           if (previousTurn > 1 && greeted === true) {
-            localState.greetedSessions[dshSessionId] = 3
-            try { saveLocal(local) } catch { /* 下次打开再判断，不写坏日志 */ }
+            await withLocalLockAsync(local, (freshLocal) => {
+              localUser(freshLocal, userId).greetedSessions[dshSessionId] = 3
+            }).catch(() => { /* 下次打开再判断，不写坏日志 */ })
             return json(res, 200, { ok: true, skipped: 'started' })
           }
           const nextTurn = Math.max(2, previousTurn + 1)
           // 先落盘标记，避免并发请求重复补同一条消息。
-          localState.greetedSessions[dshSessionId] = 3
           try {
-            saveLocal(local)
+            await withLocalLockAsync(local, (freshLocal) => {
+              localUser(freshLocal, userId).greetedSessions[dshSessionId] = 3
+            })
           } catch (reason) {
-            localState.greetedSessions[dshSessionId] = greeted
-            return json(res, 500, { error: `引导消息标记保存失败：${reason instanceof Error ? reason.message : String(reason)}` })
+            return json(res, Number.isInteger(reason?.status) ? reason.status : 500, {
+              error: `引导消息标记保存失败：${publicErrorMessage(reason, '本机状态保存失败')}`,
+            })
           }
           try {
             live.append([
@@ -498,12 +550,14 @@ export function makeRoute(local, hostCtx = null) {
         }
         // 先落盘“尝试过”标记：如果 append 只写进去一半，宁可这次没有开场白，
         // 也不能重试再写一个 turn 1（DSH 重放校验会直接判定会话日志损坏）。
-        localState.greetedSessions[dshSessionId] = 3
         try {
-          saveLocal(local)
+          await withLocalLockAsync(local, (freshLocal) => {
+            localUser(freshLocal, userId).greetedSessions[dshSessionId] = 3
+          })
         } catch (reason) {
-          delete localState.greetedSessions[dshSessionId]
-          return json(res, 500, { error: `开场白标记保存失败：${reason instanceof Error ? reason.message : String(reason)}` })
+          return json(res, Number.isInteger(reason?.status) ? reason.status : 500, {
+            error: `开场白标记保存失败：${publicErrorMessage(reason, '本机状态保存失败')}`,
+          })
         }
         try {
           live.append([
@@ -542,7 +596,25 @@ export function makeRoute(local, hostCtx = null) {
         }
         if (upstream.status !== 200) {
           let detail = ''
-          try { detail = await upstream.text() } catch (_) { /* 忽略 */ }
+          if (upstream.body !== null) {
+            const reader = upstream.body.getReader()
+            const chunks = []
+            let total = 0
+            try {
+              while (total < 4096) {
+                const { done, value } = await reader.read()
+                if (done) break
+                const remaining = 4096 - total
+                const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value
+                chunks.push(Buffer.from(slice))
+                total += slice.byteLength
+                if (value.byteLength > remaining) break
+              }
+            } catch (_) { /* 忽略 */ } finally {
+              await reader.cancel().catch(() => {})
+            }
+            detail = Buffer.concat(chunks).toString('utf8')
+          }
           return json(res, 502, { error: `事件流上游返回 ${upstream.status}`, detail: detail.slice(0, 300) })
         }
         res.writeHead(upstream.status, {
@@ -553,8 +625,17 @@ export function makeRoute(local, hostCtx = null) {
         if (typeof res.flushHeaders === 'function') res.flushHeaders()
         if (upstream.body === null) { res.end(); return }
         const streamBody = Readable.fromWeb(upstream.body)
-        streamBody.on('error', () => { try { res.end() } catch (_) { /* 忽略 */ } })
-        req.on('close', () => { controller.abort(); try { streamBody.destroy() } catch (_) { /* 忽略 */ } })
+        let cleaned = false
+        const cleanup = () => {
+          if (cleaned) return
+          cleaned = true
+          controller.abort()
+          try { streamBody.destroy() } catch (_) { /* 忽略 */ }
+          try { if (!res.writableEnded) res.end() } catch (_) { /* 忽略 */ }
+        }
+        streamBody.on('error', cleanup)
+        res.on('close', cleanup)
+        res.on('error', cleanup)
         streamBody.pipe(res)
         return
       }
@@ -577,9 +658,7 @@ export function makeRoute(local, hostCtx = null) {
         // 不阻塞接口返回：工作区同步转后台（与 /state 一致），首次可能暂缺本机文件列表，下一轮同步补齐。
         scheduleWorkspaceSync(userId, { requirements: [serverRequirement] }, local)
         const requirement = decorateRequirement(localState, baseDir, stateData, serverRequirement)
-        requirement.designFiles = listDesignFiles(requirement.folderPath, baseDir)
         attachWorkingFolders(requirement, baseDir)
-        attachDesignScreens(requirement)
         return json(res, 200, { requirement })
       }
 
@@ -587,16 +666,20 @@ export function makeRoute(local, hostCtx = null) {
         const body = await readJson(req)
         const folder = typeof body.folder === 'string' ? body.folder.trim() : ''
         if (folder === '') return json(res, 200, { valid: false, reason: '请填写一个文件夹路径' })
-        const resolved = path.resolve(folder)
-        const reason = unsafeBaseDirReason(resolved)
-        if (reason !== '') return json(res, 200, { valid: false, reason })
-        const exists = fs.existsSync(resolved)
+        let checked
+        try {
+          checked = validateTopFolder(folder, local, userId)
+        } catch (reason) {
+          return json(res, 200, { valid: false, reason: publicErrorMessage(reason, '路径不合法') })
+        }
+        const { resolved, exists } = checked
         let writable = true
         if (exists) {
           try { fs.accessSync(resolved, fs.constants.W_OK) } catch { writable = false }
         }
+        const resolvedKey = normalizePathKey(resolved)
         const hasHistory = Object.values(local.users ?? {}).some(item => (
-          typeof item.topLevelFolder === 'string' && item.topLevelFolder !== '' && path.resolve(item.topLevelFolder) === resolved
+          typeof item.topLevelFolder === 'string' && item.topLevelFolder !== '' && normalizePathKey(item.topLevelFolder) === resolvedKey
         ))
         return json(res, 200, { valid: writable, reason: writable ? '' : '目录不可写', exists, writable, hasHistory })
       }
@@ -615,9 +698,9 @@ export function makeRoute(local, hostCtx = null) {
             folderConfigured: true,
           },
         })
-        const localState = localUser(local, userId)
-        localState.topLevelFolder = folder
-        saveLocal(local)
+        await withLocalLockAsync(local, (freshLocal) => {
+          localUser(freshLocal, userId).topLevelFolder = folder
+        })
         authSessionCache.delete(session.token)
         invalidateAuthSessionsForUser(userId)
         return json(res, 200, {
@@ -674,8 +757,9 @@ export function makeRoute(local, hostCtx = null) {
           if (!isInside(realCanvas, realFile)) return json(res, 403, { error: '画布文件不在需求目录内' })
           return json(res, 200, { path: realFile, kind })
         } catch (reason) {
+          console.error('[dsh-workbench] blank canvas error', reason)
           const status = Number.isInteger(reason?.status) ? reason.status : 500
-          return json(res, status, { error: `空白画布创建失败：${reason instanceof Error ? reason.message : String(reason)}` })
+          return json(res, status, { error: `空白画布创建失败：${publicErrorMessage(reason, '请检查工作台目录权限')}` })
         }
       }
 
@@ -701,8 +785,16 @@ export function makeRoute(local, hostCtx = null) {
             const folder = requirementFolder(local, userId, stateData, requirement)
             const target = path.resolve(localPath)
             if (folder !== '' && isInside(folder, target)) {
+              assertNoSymlinkBetween(folder, target)
+              const realFolder = fs.realpathSync(folder)
               const real = fs.realpathSync(target)
-              if (isInside(fs.realpathSync(folder), real) && fs.statSync(real).isFile()) {
+              const relToFolder = path.relative(realFolder, real).split(path.sep).join('/')
+              if (
+                isInside(realFolder, real)
+                && !codeBrowserDenied(relToFolder)
+                && /\.html?$/i.test(real)
+                && fs.statSync(real).isFile()
+              ) {
                 return json(res, 200, { path: real, name: path.basename(real) })
               }
             }
@@ -739,32 +831,50 @@ export function makeRoute(local, hostCtx = null) {
             artifact.kind === 'design'
             && (ids.has(artifact.id) || (record === null && !artifact.designVersion)))
         }
-        const root = path.join(os.homedir(), '.dsh', 'cache', 'dsh-workbench', 'versions', safeSegment(requirementId, 'req'))
-        const dir = path.join(root, `${kind}-${version === null ? 'latest' : version}`)
+        const cacheKey = `${userId}:${requirementId}:${kind}:${version === null ? 'latest' : version}`
+        let task = materializeInFlight.get(cacheKey)
+        if (!task) {
+          task = (async () => {
+            const root = path.join(versionsCacheRoot(), safeSegment(userId, 'user'), safeSegment(requirementId, 'req'))
+            const dir = path.join(root, `${kind}-${version === null ? 'latest' : version}`)
+            const tmpDir = `${dir}.tmp-${crypto.randomBytes(4).toString('hex')}`
+            fs.mkdirSync(tmpDir, { recursive: true, mode: 0o700 })
+            try {
+              let firstHtml = ''
+              let firstAny = ''
+              for (const artifact of picked) {
+                const name = path.posix.basename(String(artifact.name || ''))
+                if (name === '' || name.startsWith('.') || name.includes('\\') || name.includes('/')) continue
+                const data = await serverJson(`/artifacts/${encodeURIComponent(artifact.id)}`, { token: session.token })
+                const content = typeof data?.content === 'string' ? data.content : ''
+                if (content === '') continue
+                const buffer = artifact.encoding === 'base64' ? Buffer.from(content, 'base64') : Buffer.from(content, 'utf8')
+                const target = path.join(tmpDir, name)
+                if (!isInside(tmpDir, target)) continue
+                fs.writeFileSync(target, buffer, { mode: 0o600 })
+                if (firstAny === '') firstAny = name
+                if (firstHtml === '' && /\.html?$/i.test(name)) firstHtml = name
+              }
+              if (firstAny === '') return { status: 404, body: { error: '这个版本没有可预览的文件' } }
+              fs.rmSync(dir, { recursive: true, force: true })
+              fs.renameSync(tmpDir, dir)
+              return { status: 200, body: { path: dir, name: firstHtml !== '' ? firstHtml : firstAny } }
+            } finally {
+              try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch { /* 已被 rename 或不存在 */ }
+            }
+          })()
+          materializeInFlight.set(cacheKey, task)
+          task.finally(() => {
+            if (materializeInFlight.get(cacheKey) === task) materializeInFlight.delete(cacheKey)
+          })
+        }
         try {
-          // 版本不会变；先清掉旧快照，免得「最新」里留下已经不存在的文件。
-          fs.rmSync(dir, { recursive: true, force: true })
-          fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
-          let firstHtml = ''
-          let firstAny = ''
-          for (const artifact of picked) {
-            const name = path.posix.basename(String(artifact.name || ''))
-            if (name === '' || name.startsWith('.') || name.includes('\\') || name.includes('/')) continue
-            const data = await serverJson(`/artifacts/${encodeURIComponent(artifact.id)}`, { token: session.token })
-            const content = typeof data?.content === 'string' ? data.content : ''
-            if (content === '') continue
-            const buffer = artifact.encoding === 'base64' ? Buffer.from(content, 'base64') : Buffer.from(content, 'utf8')
-            const target = path.join(dir, name)
-            if (!isInside(dir, target)) continue
-            fs.writeFileSync(target, buffer, { mode: 0o600 })
-            if (firstAny === '') firstAny = name
-            if (firstHtml === '' && /\.html?$/i.test(name)) firstHtml = name
-          }
-          if (firstAny === '') return json(res, 404, { error: '这个版本没有可预览的文件' })
-          return json(res, 200, { path: dir, name: firstHtml !== '' ? firstHtml : firstAny })
+          const outcome = await task
+          return json(res, outcome.status, outcome.body)
         } catch (reason) {
+          console.error('[dsh-workbench] materialize version error', reason)
           const status = Number.isInteger(reason?.status) ? reason.status : 500
-          return json(res, status, { error: `版本快照生成失败：${reason instanceof Error ? reason.message : String(reason)}` })
+          return json(res, status, { error: `版本快照生成失败：${publicErrorMessage(reason, '请稍后重试')}` })
         }
       }
 
@@ -782,11 +892,19 @@ export function makeRoute(local, hostCtx = null) {
         const id = decodeRoutePart(requirementDeleteMatch[1])
         // 删除前先取一次状态：老数据没有 folders 映射时，要按迭代目录推导需求目录。
         const beforeState = await serverState(session.token, { fresh: true }).catch(() => null)
-        const result = await serverAs(userId, `/requirements/${encodeURIComponent(id)}`, 'DELETE')
+        const result = await serverJson(`/requirements/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          token: session.token,
+        })
         const deleted = result?.requirement ?? { id, sessions: [] }
-        // 先删目录：folders 映射马上会被 forgetRequirementLocalState 清掉。
-        const folderCleanup = removeRequirementFolders(local, deleted, beforeState, userId)
-        const dshSessionIds = forgetRequirementLocalState(local, deleted)
+        let folderCleanup = { removed: [], failures: [] }
+        let dshSessionIds = []
+        await withLocalLockAsync(local, (freshLocal) => {
+          // 先删目录：folders 映射马上会被 forgetRequirementLocalState 清掉。
+          folderCleanup = removeRequirementFolders(freshLocal, deleted, beforeState, userId)
+          dshSessionIds = forgetRequirementLocalState(freshLocal, deleted)
+        })
+        invalidateDirScanCache()
         const sessionDeleteFailures = []
         const registry = typeof hostCtx?.get === 'function' ? hostCtx.get('workspaceRegistry') : undefined
         if (registry && typeof registry.deleteSession === 'function') {
@@ -796,7 +914,7 @@ export function makeRoute(local, hostCtx = null) {
             } catch (reason) {
               sessionDeleteFailures.push({
                 sessionId: dshSessionId,
-                error: reason instanceof Error ? reason.message : String(reason),
+                error: publicErrorMessage(reason, '会话删除失败'),
               })
             }
           }
@@ -807,8 +925,11 @@ export function makeRoute(local, hostCtx = null) {
           ...result,
           deletedSessions: Math.max(0, dshSessionIds.length - sessionDeleteFailures.length),
           sessionDeleteFailures,
-          deletedFolders: folderCleanup.removed,
-          folderDeleteFailures: folderCleanup.failures,
+          deletedFolders: folderCleanup.removed.map(p => path.basename(p)),
+          folderDeleteFailures: folderCleanup.failures.map(item => ({
+            path: path.basename(String(item.path || '')),
+            error: '删除需求目录失败',
+          })),
         })
       }
 
@@ -852,36 +973,46 @@ export function makeRoute(local, hostCtx = null) {
         })
         const record = result.session
         if (record && record.id) {
-          if (dshSessionId !== '') {
-            localState.sessions[record.id] = { dshSessionId, workspaceId, folderPath }
-            localState.dshSessions[dshSessionId] = record.id
-            localState.sessionOwners[dshSessionId] = record.id
-            localState.sessionUsers[dshSessionId] = userId
-          }
-          // 只有显式给出资料目录时才覆盖需求文件夹映射；新流程把会话放进
-          // 迭代目录，不能让迭代目录冒充需求的资料目录。
-          if (requirementFolder) localState.folders[id] = requirementFolder
-          saveLocal(local)
+          await withLocalLockAsync(local, (freshLocal) => {
+            const st = localUser(freshLocal, userId)
+            if (dshSessionId !== '') {
+              st.sessions[record.id] = { dshSessionId, workspaceId, folderPath }
+              st.dshSessions[dshSessionId] = record.id
+              st.sessionOwners[dshSessionId] = record.id
+              st.sessionUsers[dshSessionId] = userId
+            }
+            // 只有显式给出资料目录时才覆盖需求文件夹映射；新流程把会话放进
+            // 迭代目录，不能让迭代目录冒充需求的资料目录。
+            if (requirementFolder) st.folders[id] = requirementFolder
+          })
         }
         const stateData = await serverState(session.token, { fresh: true })
-        const requirement = decorateRequirement(localState, baseDirFor(local, userId), stateData, result.requirement)
+        const requirement = decorateRequirement(localUser(local, userId), baseDirFor(local, userId), stateData, result.requirement)
         return json(res, 200, { ...result, requirement })
       }
 
       const unbindMatch = /^\/requirements\/([^/]+)\/sessions\/([^/]+)\/unbind$/.exec(route)
       if (req.method === 'POST' && unbindMatch) {
+        const requirementId = decodeRoutePart(unbindMatch[1])
         const recordId = decodeRoutePart(unbindMatch[2])
-        const localState = localUser(local, userId)
-        const mapping = localState.sessions[recordId]
-        if (mapping && typeof mapping.dshSessionId === 'string') {
-          delete localState.dshSessions[mapping.dshSessionId]
-          delete localState.sessionOwners[mapping.dshSessionId]
-          delete localState.sessionUsers[mapping.dshSessionId]
-          // 解绑后重新绑定到同一 DSH 会话时应能重新收到开场白（如果它仍是空会话）。
-          delete localState.greetedSessions[mapping.dshSessionId]
+        const stateData = await serverState(session.token)
+        const targetReq = (stateData.requirements || []).find(item => item.id === requirementId)
+        const ownsRecord = targetReq && (targetReq.sessions || []).some(s => s.id === recordId)
+        if (!ownsRecord) {
+          return json(res, 404, { error: '会话记录不存在或不属于该需求' })
         }
-        delete localState.sessions[recordId]
-        saveLocal(local)
+        await withLocalLockAsync(local, (freshLocal) => {
+          const st = localUser(freshLocal, userId)
+          const mapping = st.sessions[recordId]
+          if (mapping && typeof mapping.dshSessionId === 'string') {
+            delete st.dshSessions[mapping.dshSessionId]
+            delete st.sessionOwners[mapping.dshSessionId]
+            delete st.sessionUsers[mapping.dshSessionId]
+            // 解绑后重新绑定到同一 DSH 会话时应能重新收到开场白（如果它仍是空会话）。
+            delete st.greetedSessions[mapping.dshSessionId]
+          }
+          delete st.sessions[recordId]
+        })
         return json(res, 200, { ok: true })
       }
 
@@ -891,33 +1022,34 @@ export function makeRoute(local, hostCtx = null) {
         const body = await readJson(req)
         const localState = localUser(local, userId)
         const baseDir = baseDirFor(local, userId)
-        let files = Array.isArray(body.files) ? body.files : []
+        const requestedFiles = Array.isArray(body.files) && body.files.length > 0 ? body.files : undefined
+        const stateData = await serverState(session.token, { fresh: true })
+        const baseRequirement = (stateData.requirements || []).find(item => item.id === id)
+        if (!baseRequirement) return json(res, 404, { error: '需求不存在' })
         let folder = ''
         try {
           folder = assertLocalFolderInside(baseDir, localState.folders[id], '需求目录')
         } catch { /* 旧需求可能没有映射，下面按服务端迭代/标题推导 */ }
         if (folder === '') {
-          const stateData = await serverState(session.token, { fresh: true })
-          const baseRequirement = (stateData.requirements || []).find(item => item.id === id)
-          if (baseRequirement) folder = folderPathFor(localState, baseDir, stateData, baseRequirement)
+          folder = folderPathFor(localState, baseDir, stateData, baseRequirement)
         }
-        if (files.length === 0 && folder) {
-          files = listDesignFiles(folder, baseDir).map(file => file.relativePath)
-        }
-        // 版本文件列表只记 HTML 屏；样式/脚本等支持文件也上传，供跨角色预览内联相对引用。
-        const supportFiles = folder ? listDesignSupportFiles(folder, baseDir) : []
-        const upload = await uploadDesignArtifacts(
+        const { files, upload, pendingArtifactIds } = await prepareDesignDelivery(
+          local,
           userId,
+          stateData,
+          baseRequirement,
           folder,
-          baseDir,
-          id,
-          [...new Set([...files, ...supportFiles])],
+          requestedFiles,
+          { token: session.token },
         )
+        const artifactIds = [...new Set([...upload.artifactIds, ...pendingArtifactIds])]
         const result = await serverJson(`/requirements/${encodeURIComponent(id)}/design-deliver`, {
           method: 'POST',
           token: session.token,
-          body: { summary: body.summary, files, artifactIds: upload.artifactIds },
+          body: { summary: body.summary, files, artifactIds },
         })
+        clearUserSyncThrottle(userId)
+        invalidateDirScanCache(folder)
         return json(res, 200, { ...result, uploadWarnings: upload.warnings })
       }
 
@@ -943,6 +1075,8 @@ export function makeRoute(local, hostCtx = null) {
           body: {},
         })
         const cleanup = folder === '' ? { warnings: [] } : removeLocalDesignFiles(folder, baseDir)
+        clearUserSyncThrottle(userId)
+        invalidateDirScanCache(folder)
         const stateData = await serverState(session.token)
         const requirement = decorateRequirement(localState, baseDir, stateData, result.requirement)
         return json(res, 200, { ...result, requirement, warnings: cleanup.warnings })
@@ -966,9 +1100,16 @@ export function makeRoute(local, hostCtx = null) {
       if (result.ok && method === 'POST') {
         const userMatch = /^\/admin\/users\/([^/]+)$/.exec(route)
         if (userMatch) {
-          invalidateAuthSessionsForUser(decodeRoutePart(userMatch[1]))
+          const targetUserId = decodeRoutePart(userMatch[1])
+          invalidateAuthSessionsForUser(targetUserId)
+          if (body?.active === false) {
+            revokePreviewTicketsForUser(targetUserId)
+          }
         } else if (route.startsWith('/skills')) {
-          void syncPublishedSkills(hostCtx, local)
+          invalidatePublishedSkillsCache()
+          void syncPublishedSkills(hostCtx, local, { force: true, token: session.token })
+        } else if (/^\/requirements\/[^/]+\/submit$/.test(route)) {
+          clearUserSyncThrottle(userId)
         }
       }
       return json(res, result.status, result.data)

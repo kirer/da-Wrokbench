@@ -373,7 +373,6 @@
       const workIds = useMemo(() => {
         const ids = []
         for (const iteration of (state?.iterations ?? [])) {
-          if (iteration.archived === true) continue
           for (const requirement of iterationRequirements(state, iteration.id)) {
             const count = kind === 'design'
               ? (requirement.designScreens?.length ?? 0)
@@ -393,7 +392,7 @@
           return
         }
         if (typeof work?.sessionId !== 'string' || work.sessionId === '') {
-          publishCommandToast({ seq: ++commandToastSeq, name: kind === 'design' ? '设计稿' : '原型', kind: 'info', text: kind === 'design' ? '这条需求还没有设计会话，先在设计会话里交付设计稿。' : '这条需求还没有可进入的需求会话。' })
+          publishCommandToast({ name: kind === 'design' ? '设计稿' : '原型', kind: 'info', text: kind === 'design' ? '这条需求还没有设计会话，先在设计会话里交付设计稿。' : '这条需求还没有可进入的需求会话。' })
           return
         }
         try { ctx.uiWorkspace.openSession(work.sessionId) } catch (reason) { console.warn('[dsh-workbench] open session failed', reason) }
@@ -533,12 +532,13 @@
         event.target.value = ''
         if (file === null) return
         if (!/^image\/(png|jpeg|webp|gif)$/i.test(file.type)) {
-          publishCommandToast({ seq: ++commandToastSeq, name: '草稿图', kind: 'error', text: '只支持 PNG、JPEG、WebP、GIF 图片。' })
+          publishCommandToast({ name: '草稿图', kind: 'error', text: '只支持 PNG、JPEG、WebP、GIF 图片。' })
           return
         }
-        const editor = document.querySelector('[data-lexical-editor="true"]')
+        const editor = document.querySelector('.dsh-wb-dock [data-lexical-editor="true"]')
+          ?? document.querySelector('[data-lexical-editor="true"]')
         if (editor === null) {
-          publishCommandToast({ seq: ++commandToastSeq, name: '草稿图', kind: 'error', text: '没找到聊天输入框，先打开一个会话。' })
+          publishCommandToast({ name: '草稿图', kind: 'error', text: '没找到聊天输入框，先打开一个会话。' })
           return
         }
         try {
@@ -553,10 +553,10 @@
           }
           editor.focus()
           editor.dispatchEvent(paste)
-          publishCommandToast({ seq: ++commandToastSeq, name: '草稿图', kind: 'info', text: '草稿图已放进输入框，补一句说明再发送。' })
+          publishCommandToast({ name: '草稿图', kind: 'info', text: '草稿图已放进输入框，补一句说明再发送。' })
         } catch (reason) {
           console.warn('[dsh-workbench] 草稿图放进输入框失败', reason)
-          publishCommandToast({ seq: ++commandToastSeq, name: '草稿图', kind: 'error', text: '没能放进输入框，也可以直接把图片拖进输入框。' })
+          publishCommandToast({ name: '草稿图', kind: 'error', text: '没能放进输入框，也可以直接把图片拖进输入框。' })
         }
       }
       return h('span', { className: 'dsh-wb-draftimg' },
@@ -588,7 +588,7 @@
         },
           h('button', { className: 'dsh-wb-toast-close', type: 'button', 'aria-label': '关闭提示', onClick: () => dismissToast(toast.seq) }, '×'),
           h('div', { className: 'dsh-wb-command-toast-head' },
-            toast.name ? h('code', null, `/${toast.name}`) : null,
+            toast.name ? h('code', null, toast.command ? `/${toast.name}` : toast.name) : null,
             h('span', null, toast.kind === 'error' ? '出错了' : '已完成'),
           ),
           h('div', { className: 'dsh-wb-command-toast-body' }, toast.text || '（无输出）'),

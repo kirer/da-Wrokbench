@@ -14,11 +14,11 @@
 
 import fs from 'node:fs'
 import { API_PREFIX, SERVER_URL } from './lib/config.js'
-import { baseDirOverride, defaultBaseDir, loadLocal, localFile, setBaseDir } from './lib/local.js'
+import { baseDirOverride, baseDirFor, defaultBaseDir, loadLocal, localFile, setBaseDir } from './lib/local.js'
 import { makeRoute } from './lib/routes.js'
 import { mountCanvas } from './lib/canvas.js'
 import { registerTools } from './lib/tools.js'
-import { registerSkills, syncPublishedSkills } from './lib/skills.js'
+import { registerSkills } from './lib/skills.js'
 import { registerCommands } from './lib/commands.js'
 
 export const name = 'dsh-workbench'
@@ -52,11 +52,10 @@ export function apply(ctx, config = {}) {
   registerTools(ctx, local)
   registerSkills(ctx, local)
   registerCommands(ctx, local)
-  void syncPublishedSkills(ctx, local)
 
   ctx.logger?.info?.(`[dsh-workbench] team server: ${SERVER_URL}`)
   ctx.logger?.info?.(`[dsh-workbench] local state: ${localFile()}`)
-  ctx.logger?.info?.(`[dsh-workbench] requirement folders: ${defaultBaseDir()}`)
+  ctx.logger?.info?.(`[dsh-workbench] requirement folders: ${Object.keys(local.users ?? {}).map(id => `${id}=${baseDirFor(local, id)}`).join(', ') || `${defaultBaseDir()}/<userId>`}`)
 }
 
 // 仅供 tests/host-bff.mjs 使用的内部入口；不属于插件公开 API。

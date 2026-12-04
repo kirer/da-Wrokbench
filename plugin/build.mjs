@@ -2,10 +2,11 @@
 // 目前是确定性拼接（产物与拆分前逐字节一致）；后续可平滑换成 esbuild 打包。
 import fs from 'node:fs'
 import path from 'node:path'
+import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const read = (name) => fs.readFileSync(path.join(here, 'src', name), 'utf8')
+const read = (name) => fs.readFileSync(path.join(here, 'src', name), 'utf8').replace(/\r\n?/g, '\n')
 let out = read('main.template.js')
 const parts = {
   '/*__DESIGN_CSS__*/': 'css-design.js',
@@ -22,8 +23,25 @@ const parts = {
   '/*__CANVAS__*/': 'canvas-session.js',
   '/*__SESSION__*/': 'session-admin.js',
 }
-for (const [token, file] of Object.entries(parts)) {
-  out = out.split(token).join(read(file).replace(/\n$/, ''))
+const seen = new Set()
+out = out.replace(/\/\*__([A-Z0-9_]+)__\*\//g, (token) => {
+  if (!Object.hasOwn(parts, token)) {
+    throw new Error(`未知占位符：${token}`)
+  }
+  seen.add(token)
+  return read(parts[token]).replace(/\n$/, '')
+})
+for (const token of Object.keys(parts)) {
+  if (!seen.has(token)) {
+    throw new Error(`模板缺少占位符：${token}`)
+  }
 }
+if (/\/\*__[A-Z0-9_]+__\*\//.test(out)) {
+  throw new Error('构建产物存在未替换的占位符')
+}
+if (out.includes('\r')) {
+  throw new Error('构建产物存在裸 \\r')
+}
+new vm.Script(out, { filename: 'client.js' })
 fs.writeFileSync(path.join(here, 'client.js'), out)
 console.log('built client.js from src/')

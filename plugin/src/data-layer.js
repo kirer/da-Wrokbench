@@ -13,8 +13,13 @@
     async function api(path, options = {}) {
       const { timeoutMs = 20000, signal: externalSignal, ...rest } = options
       const token = readToken()
+      const method = String(rest.method || 'GET').toUpperCase()
+      const desktopToken = (typeof window !== 'undefined' && typeof window.__DSH_DESKTOP_TOKEN__ === 'string')
+        ? window.__DSH_DESKTOP_TOKEN__.trim()
+        : ''
       const headers = {
-        ...(rest.body === undefined ? {} : { 'content-type': 'application/json' }),
+        ...((rest.body !== undefined || ['POST', 'PUT', 'PATCH'].includes(method)) ? { 'content-type': 'application/json' } : {}),
+        ...(desktopToken !== '' ? { 'x-dsh-desktop-token': desktopToken } : {}),
         ...(token !== '' ? { authorization: `Bearer ${token}` } : {}),
         ...(rest.headers || {}),
       }
@@ -173,7 +178,12 @@
         inFlight: false,
         refs: 0,
         pollers: 0,
+        active: false,
+        pollEpoch: 0,
         timer: null,
+        abortController: null,
+        gcTimer: null,
+        lastFingerprint: null,
         failures: 0,
         onVisibility: null,
         eventSource: null,
@@ -182,7 +192,8 @@
 
     // 轮询失败时按 2 的倍数退避（最长 30 秒），成功一次就回到基础间隔：
     // 服务端重启或断网时，别让每个打开的会话每 2.5 秒各打一次。
-    function schedulePoll(store, tick, baseDelay) {
+    function schedulePoll(store, tick, baseDelay, epoch) {
+      if (!store.active || store.pollEpoch !== epoch) return
       const failed = typeof store.snapshot.error === 'string' && store.snapshot.error !== ''
       store.failures = failed ? store.failures + 1 : 0
       const delay = store.failures === 0 ? baseDelay : Math.min(30000, baseDelay * 2 ** Math.min(store.failures, 4))
@@ -196,38 +207,78 @@
 
     const workbenchStore = createDataStore({ state: null, error: null, loading: true })
 
+    function workbenchPollInterval() {
+      return workbenchStore.eventSource?.readyState === 1 ? 45000 : 3000
+    }
+
     async function reloadWorkbench() {
       const id = ++workbenchStore.requestId
+      if (workbenchStore.abortController !== null) workbenchStore.abortController.abort()
+      const controller = new AbortController()
+      workbenchStore.abortController = controller
       try {
-        const next = await api('state')
-        if (id !== workbenchStore.requestId) return
+        const next = await api('state', { signal: controller.signal })
+        if (controller.signal.aborted || id !== workbenchStore.requestId) return
+        const fp = JSON.stringify(next)
+        if (
+          fp === workbenchStore.lastFingerprint
+          && workbenchStore.snapshot.error === null
+          && workbenchStore.snapshot.loading === false
+        ) {
+          return
+        }
+        workbenchStore.lastFingerprint = fp
         emitStore(workbenchStore, { state: next, error: null, loading: false })
       } catch (reason) {
-        if (id !== workbenchStore.requestId) return
+        if (controller.signal.aborted || id !== workbenchStore.requestId) return
+        workbenchStore.lastFingerprint = null
         emitStore(workbenchStore, { error: reason instanceof Error ? reason.message : String(reason), loading: false })
+      } finally {
+        if (workbenchStore.abortController === controller) workbenchStore.abortController = null
       }
     }
 
     function startWorkbenchPolling() {
-      if (workbenchStore.timer !== null) return
+      if (workbenchStore.active) return
+      workbenchStore.active = true
+      const epoch = ++workbenchStore.pollEpoch
       const tick = () => {
+        if (!workbenchStore.active || workbenchStore.pollEpoch !== epoch) return
         if (workbenchStore.timer !== null) { clearTimeout(workbenchStore.timer); workbenchStore.timer = null }
-        if (workbenchStore.inFlight || document.visibilityState === 'hidden') { schedulePoll(workbenchStore, tick, 3000); return }
+        if (workbenchStore.inFlight || document.visibilityState === 'hidden') {
+          schedulePoll(workbenchStore, tick, workbenchPollInterval(), epoch)
+          return
+        }
         workbenchStore.inFlight = true
         void reloadWorkbench().finally(() => {
-          workbenchStore.inFlight = false
-          schedulePoll(workbenchStore, tick, 3000)
+          if (workbenchStore.pollEpoch === epoch) workbenchStore.inFlight = false
+          if (workbenchStore.active && workbenchStore.pollEpoch === epoch) {
+            schedulePoll(workbenchStore, tick, workbenchPollInterval(), epoch)
+          }
         })
       }
-      workbenchStore.onVisibility = () => { if (document.visibilityState === 'visible') tick() }
+      workbenchStore.onVisibility = () => {
+        if (workbenchStore.active && workbenchStore.pollEpoch === epoch && document.visibilityState === 'visible') {
+          tick()
+        }
+      }
       document.addEventListener('visibilitychange', workbenchStore.onVisibility)
       tick()
     }
 
     function stopWorkbenchPolling() {
-      if (workbenchStore.timer === null) return
-      clearTimeout(workbenchStore.timer)
-      workbenchStore.timer = null
+      workbenchStore.active = false
+      workbenchStore.pollEpoch += 1
+      workbenchStore.inFlight = false
+      workbenchStore.requestId += 1
+      if (workbenchStore.timer !== null) {
+        clearTimeout(workbenchStore.timer)
+        workbenchStore.timer = null
+      }
+      if (workbenchStore.abortController !== null) {
+        workbenchStore.abortController.abort()
+        workbenchStore.abortController = null
+      }
       if (workbenchStore.onVisibility !== null) {
         document.removeEventListener('visibilitychange', workbenchStore.onVisibility)
         workbenchStore.onVisibility = null
@@ -258,8 +309,12 @@
     // 切换账号（或退出登录）时清掉内存里的工作台数据和需求缓存，避免短暂显示上一个账号的内容。
     function resetDataCaches() {
       workbenchStore.requestId += 1
+      workbenchStore.lastFingerprint = null
       stopWorkbenchStream()
       emitStore(workbenchStore, { state: null, error: null, loading: true })
+      if (typeof promptRefreshed !== 'undefined' && typeof promptRefreshed.clear === 'function') promptRefreshed.clear()
+      if (typeof greetingRequested !== 'undefined' && typeof greetingRequested.clear === 'function') greetingRequested.clear()
+      if (typeof greetingUpgraded !== 'undefined' && typeof greetingUpgraded.clear === 'function') greetingUpgraded.clear()
       // 预览票据绑在上一个账号上：票据会让宿主按上一个用户的 baseDir 解析
       // 本机文件。不清理，B 在 A 登出后的 120 秒内登录会看到 A 的需求目录。
       previewTickets.clear()
@@ -271,6 +326,7 @@
       // store 清空，正在运行的轮询器会用新 token 重新取数。
       for (const store of requirementStores.values()) {
         store.requestId += 1
+        store.lastFingerprint = null
         emitStore(store, {
           requirement: null,
           error: null,
@@ -306,10 +362,6 @@
       const key = typeof sessionId === 'string' ? sessionId : ''
       let store = requirementStores.get(key)
       if (store === undefined) {
-        // 先清掉所有不再被引用的旧 store，避免频繁切换会话时堆积。
-        for (const [oldKey, old] of requirementStores) {
-          if (old.refs <= 0 && old.timer === null) requirementStores.delete(oldKey)
-        }
         store = createDataStore({ sid: key, requirement: null, error: null, loading: key !== '' })
         store.key = key
         requirementStores.set(key, store)
@@ -318,43 +370,83 @@
     }
 
     async function reloadRequirementStore(store, sessionId) {
+      if (store.abortController !== null) store.abortController.abort()
       if (typeof sessionId !== 'string' || sessionId === '') {
         store.requestId += 1
+        store.abortController = null
+        store.lastFingerprint = null
         emitStore(store, { sid: '', requirement: null, error: null, loading: false })
         return
       }
       const id = ++store.requestId
+      const controller = new AbortController()
+      store.abortController = controller
       if (store.snapshot.requirement === null) emitStore(store, { loading: true })
       try {
-        const body = await api(`requirement?sessionId=${encodeURIComponent(sessionId)}`)
-        if (id !== store.requestId) return
-        emitStore(store, { sid: sessionId, requirement: body.requirement ?? null, error: null, loading: false })
+        const body = await api(`requirement?sessionId=${encodeURIComponent(sessionId)}`, { signal: controller.signal })
+        if (controller.signal.aborted || id !== store.requestId) return
+        const nextReq = body.requirement ?? null
+        const fp = JSON.stringify(nextReq)
+        if (
+          fp === store.lastFingerprint
+          && store.snapshot.sid === sessionId
+          && store.snapshot.error === null
+          && store.snapshot.loading === false
+        ) {
+          return
+        }
+        store.lastFingerprint = fp
+        emitStore(store, { sid: sessionId, requirement: nextReq, error: null, loading: false })
       } catch (reason) {
-        if (id !== store.requestId) return
+        if (controller.signal.aborted || id !== store.requestId) return
+        store.lastFingerprint = null
         emitStore(store, { sid: sessionId, error: reason instanceof Error ? reason.message : String(reason), loading: false })
+      } finally {
+        if (store.abortController === controller) store.abortController = null
       }
     }
 
     function startRequirementPolling(store, sessionId) {
-      if (store.timer !== null || sessionId === '') return
+      if (store.active || sessionId === '') return
+      store.active = true
+      const epoch = ++store.pollEpoch
       const tick = () => {
+        if (!store.active || store.pollEpoch !== epoch) return
         if (store.timer !== null) { clearTimeout(store.timer); store.timer = null }
-        if (store.inFlight || document.visibilityState === 'hidden') { schedulePoll(store, tick, 2500); return }
+        if (store.inFlight || document.visibilityState === 'hidden') {
+          schedulePoll(store, tick, 2500, epoch)
+          return
+        }
         store.inFlight = true
         void reloadRequirementStore(store, sessionId).finally(() => {
-          store.inFlight = false
-          schedulePoll(store, tick, 2500)
+          if (store.pollEpoch === epoch) store.inFlight = false
+          if (store.active && store.pollEpoch === epoch) {
+            schedulePoll(store, tick, 2500, epoch)
+          }
         })
       }
-      store.onVisibility = () => { if (document.visibilityState === 'visible') tick() }
+      store.onVisibility = () => {
+        if (store.active && store.pollEpoch === epoch && document.visibilityState === 'visible') {
+          tick()
+        }
+      }
       document.addEventListener('visibilitychange', store.onVisibility)
       tick()
     }
 
     function stopRequirementPolling(store) {
-      if (store.timer === null) return
-      clearTimeout(store.timer)
-      store.timer = null
+      store.active = false
+      store.pollEpoch += 1
+      store.inFlight = false
+      store.requestId += 1
+      if (store.timer !== null) {
+        clearTimeout(store.timer)
+        store.timer = null
+      }
+      if (store.abortController !== null) {
+        store.abortController.abort()
+        store.abortController = null
+      }
       if (store.onVisibility !== null) {
         document.removeEventListener('visibilitychange', store.onVisibility)
         store.onVisibility = null
@@ -366,6 +458,7 @@
       const store = requirementStoreFor(sessionId)
       const [snapshot, setSnapshot] = useState(store.snapshot)
       useEffect(() => {
+        if (store.gcTimer !== null) { clearTimeout(store.gcTimer); store.gcTimer = null }
         setSnapshot(store.snapshot)
         const listener = () => setSnapshot(store.snapshot)
         store.listeners.add(listener)
@@ -386,10 +479,12 @@
           }
           // 页面离开后没人再读这个会话：延迟 5 秒回收，给频繁切换留一点余量，
           // 期间如果又被重新进入则保留，避免反复重建轮询器。
-          if (store.refs <= 0 && store.timer === null) {
+          if (store.refs <= 0 && !store.active && store.timer === null) {
             const dying = store
-            setTimeout(() => {
-              if (dying.refs <= 0 && dying.timer === null) requirementStores.delete(dying.key)
+            if (dying.gcTimer !== null) clearTimeout(dying.gcTimer)
+            dying.gcTimer = setTimeout(() => {
+              dying.gcTimer = null
+              if (dying.refs <= 0 && !dying.active && dying.timer === null) requirementStores.delete(dying.key)
             }, 5000)
           }
         }

@@ -118,7 +118,7 @@
       )
     }
 
-    function ProfileForm({ mode, user, platformGroups, platforms, defaultBaseDir, onSubmit, onCancel }) {
+    function ProfileForm({ mode, user, provider = 'mock', platformGroups, platforms, defaultBaseDir, onSubmit, onCancel }) {
       const groups = useMemo(() => activePlatformGroups(platformGroups ?? [], platforms ?? []), [platformGroups, platforms])
       const [step, setStep] = useState(0)
       const [role, setRole] = useState(user.activeRole || user.roles[0] || '')
@@ -229,11 +229,11 @@
                 h('dt', null, '职能'), h('dd', null, user.roles.map(item => h(DesignChip, { key: item, tone: 'plain' }, roleLabelOf(item)))),
                 h('dt', null, '平台'), h('dd', null, selected.length === 0 ? h('span', { className: 'muted' }, '未选择') : selected.map(id => h(DesignChip, { key: id, tone: 'plain' }, (platforms ?? []).find(item => item.id === id)?.name ?? id))),
                 h('dt', null, '顶级文件夹'), h('dd', { className: 'mono', style: { fontSize: '12px' } }, folder.trim() || '未填写'),
-                h('dt', null, '认证模式'), h('dd', null, h('span', { className: 'badge badge--mock' }, auth.provider === 'mock' ? 'Mock 测试登录' : '钉钉授权登录')),
+                h('dt', null, '认证模式'), h('dd', null, h('span', { className: 'badge badge--mock' }, provider === 'mock' ? 'Mock 测试登录' : '钉钉授权登录')),
               ),
               h('div', { className: 'banner banner--mock', style: { marginTop: '16px' } },
                 h(DesignIcon, { name: 'shield' }),
-                h('span', null, auth.provider === 'mock'
+                h('span', null, provider === 'mock'
                   ? '当前为 Mock 模式，不连接钉钉；正式环境界面一致，只换登录方式。'
                   : '当前为钉钉授权登录，身份和部门来自企业通讯录。'),
               ),
@@ -285,6 +285,7 @@
         h(ProfileForm, {
           mode: 'onboarding',
           user: auth.user,
+          provider: auth.provider,
           platformGroups: auth.platformGroups,
           platforms: auth.platforms,
           defaultBaseDir: auth.defaultBaseDir,
@@ -296,25 +297,51 @@
     function SettingsPage({ auth, state, onReload, onToast, onOpenPlatform, onOpenAdmin }) {
       const user = state.currentUser ?? auth.user
       const groups = useMemo(() => activePlatformGroups(state.platformGroups ?? [], state.platforms ?? []), [state.platformGroups, state.platforms])
-      const [role, setRole] = useState(user.activeRole || user.roles[0] || '')
-      const [selected, setSelected] = useState(() => defaultProfilePlatformIds(user, groups))
-      const [folder, setFolder] = useState(user.onboarding?.topLevelFolder || state.baseDir || '~/DSH-Workbench')
+      const initialRole = user.activeRole || user.roles[0] || ''
+      const initialFolder = user.onboarding?.topLevelFolder || state.baseDir || '~/DSH-Workbench'
+      const initialPlatforms = useMemo(() => defaultProfilePlatformIds(user, groups), [user, groups])
+      const [role, setRole] = useState(initialRole)
+      const [selected, setSelected] = useState(() => initialPlatforms)
+      const [folder, setFolder] = useState(initialFolder)
       const [folderHint, setFolderHint] = useState(null)
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
       const [saved, setSaved] = useState(false)
+      const isDirty = role !== initialRole
+        || folder.trim() !== initialFolder.trim()
+        || [...selected].sort().join(',') !== [...initialPlatforms].sort().join(',')
       const isAdmin = (user.roles ?? []).includes('admin')
       const canConfig = (user.roles ?? []).includes('lead') || isAdmin
-      const toggle = id => setSelected(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id])
+      const toggle = id => {
+        setSaved(false)
+        setSelected(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id])
+      }
+      useEffect(() => {
+        if (!isDirty) return undefined
+        const onBeforeUnload = (event) => {
+          event.preventDefault()
+          event.returnValue = ''
+        }
+        window.addEventListener('beforeunload', onBeforeUnload)
+        return () => window.removeEventListener('beforeunload', onBeforeUnload)
+      }, [isDirty])
       useEffect(() => {
         const value = folder.trim()
         if (value === '') { setFolderHint(null); return undefined }
+        const controller = new AbortController()
         const timer = setTimeout(() => {
-          api('onboarding/precheck', { method: 'POST', body: JSON.stringify({ folder: value }) })
-            .then(hint => setFolderHint(hint))
-            .catch(() => setFolderHint(null))
+          api('onboarding/precheck', {
+            method: 'POST',
+            body: JSON.stringify({ folder: value }),
+            signal: controller.signal,
+          })
+            .then(hint => { if (!controller.signal.aborted) setFolderHint(hint) })
+            .catch(() => { if (!controller.signal.aborted) setFolderHint(null) })
         }, 400)
-        return () => clearTimeout(timer)
+        return () => {
+          clearTimeout(timer)
+          controller.abort()
+        }
       }, [folder])
       const save = async () => {
         if (busy || folder.trim() === '' || (user.roles ?? []).length === 0 || (folderHint && folderHint.valid === false)) return
@@ -364,8 +391,9 @@
                       key: item,
                       role: 'button',
                       tabIndex: 0,
-                      onClick: () => setRole(item),
-                      onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setRole(item) } },
+                      'aria-pressed': role === item,
+                      onClick: () => { setSaved(false); setRole(item) },
+                      onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSaved(false); setRole(item) } },
                     },
                       h('div', { className: 'rt' }, h('span', { className: 'r' }), roleLabel(item)),
                       h('div', { className: 'rd' }, item === 'lead' ? '管迭代与排期，可创建需求和指定负责人'
@@ -388,6 +416,7 @@
                           key: platform.id,
                           role: 'button',
                           tabIndex: 0,
+                          'aria-pressed': selected.includes(platform.id),
                           onClick: () => toggle(platform.id),
                           onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle(platform.id) } },
                         }, h('span', { className: 'box' }), platform.name))),
@@ -542,7 +571,7 @@
             h('button', {
               className: 'dsh-wb-btn dsh-wb-btn--sm dsh-wb-btn--ghost',
               type: 'button',
-              disabled: busy || first || typeof onMove !== 'function',
+              disabled: busy || platform.active === false || first || typeof onMove !== 'function',
               title: '上移',
               'aria-label': `上移 ${platform.name}`,
               onClick: () => onMove?.(platform, -1),
@@ -550,7 +579,7 @@
             h('button', {
               className: 'dsh-wb-btn dsh-wb-btn--sm dsh-wb-btn--ghost',
               type: 'button',
-              disabled: busy || last || typeof onMove !== 'function',
+              disabled: busy || platform.active === false || last || typeof onMove !== 'function',
               title: '下移',
               'aria-label': `下移 ${platform.name}`,
               onClick: () => onMove?.(platform, 1),
@@ -602,10 +631,11 @@
       const [platformName, setPlatformName] = useState('')
       const [platformShort, setPlatformShort] = useState('')
       const [platformGroupId, setPlatformGroupId] = useState('')
+      const [confirmArchiveTarget, setConfirmArchiveTarget] = useState(null)
       const groups = state.platformGroups ?? []
       const platforms = state.platforms ?? []
       const activeGroups = useMemo(() => groups.filter(group => group.active !== false), [groups])
-      const modal = useModalBehavior(onClose)
+      const modal = useModalBehavior(onClose, busy === '')
 
       useEffect(() => {
         if (platformGroupId === '' && activeGroups.length > 0) setPlatformGroupId(activeGroups[0].id)
@@ -697,7 +727,14 @@
                     group,
                     busy: busy !== '',
                     onSave: (item, body) => act('group-save', `platform-groups/${encodeURIComponent(item.id)}`, body),
-                    onArchive: (item, restore) => act('group-archive', `platform-groups/${encodeURIComponent(item.id)}/${restore ? 'restore' : 'archive'}`, {}),
+                    onArchive: (item, restore) => {
+                      if (restore) {
+                        setConfirmArchiveTarget(null)
+                        void act('group-archive', `platform-groups/${encodeURIComponent(item.id)}/restore`, {})
+                      } else {
+                        setConfirmArchiveTarget({ kind: 'group', item })
+                      }
+                    },
                   })),
             ),
           ),
@@ -738,20 +775,60 @@
             h('div', { className: 'dsh-wb-platform-list' },
               platforms.length === 0
                 ? h('div', { className: 'dsh-wb-note' }, '还没有平台。')
-                : platforms.map((platform, index) => h(PlatformRow, {
-                    key: platform.id,
-                    platform,
-                    groups,
-                    users: state.users ?? [],
-                    busy: busy !== '',
-                    first: index === 0,
-                    last: index === platforms.length - 1,
-                    onMove: (item, delta) => { void movePlatform(item, delta) },
-                    onSave: (item, body) => act('platform-save', `platforms/${encodeURIComponent(item.id)}`, body),
-                    onArchive: (item, restore) => act('platform-archive', `platforms/${encodeURIComponent(item.id)}/${restore ? 'restore' : 'archive'}`, {}),
-                  })),
+                : [...groups, { id: '__other__', name: '其他分组' }]
+                    .map((group) => {
+                      const groupItems = group.id === '__other__'
+                        ? platforms.filter(p => !groups.some(g => g.id === p.groupId))
+                        : platforms.filter(p => p.groupId === group.id)
+                      if (groupItems.length === 0) return null
+                      const activeSiblings = groupItems
+                        .filter(item => item.active !== false)
+                        .sort((a, b) => Number(a.order) - Number(b.order))
+                      const sortedItems = [...groupItems].sort((a, b) => Number(a.order) - Number(b.order))
+                      return h('div', { key: group.id, style: { display: 'grid', gap: '6px' } },
+                        h('div', { className: 'dsh-wb-note' }, group.name),
+                        sortedItems.map((platform) => {
+                          const activeIdx = activeSiblings.findIndex(item => item.id === platform.id)
+                          return h(PlatformRow, {
+                            key: platform.id,
+                            platform,
+                            groups,
+                            users: state.users ?? [],
+                            busy: busy !== '',
+                            first: activeIdx <= 0,
+                            last: activeIdx < 0 || activeIdx === activeSiblings.length - 1,
+                            onMove: (item, delta) => { void movePlatform(item, delta) },
+                            onSave: (item, body) => act('platform-save', `platforms/${encodeURIComponent(item.id)}`, body),
+                            onArchive: (item, restore) => {
+                              if (restore) {
+                                setConfirmArchiveTarget(null)
+                                void act('platform-archive', `platforms/${encodeURIComponent(item.id)}/restore`, {})
+                              } else {
+                                setConfirmArchiveTarget({ kind: 'platform', item })
+                              }
+                            },
+                          })
+                        }),
+                      )
+                    }),
             ),
           ),
+          confirmArchiveTarget !== null
+            ? h(ConfirmDialog, {
+                title: `确认归档${confirmArchiveTarget.kind === 'group' ? '平台组' : '平台'}`,
+                confirmLabel: '确认归档',
+                busy: busy !== '',
+                onClose: () => setConfirmArchiveTarget(null),
+                onConfirm: () => {
+                  const target = confirmArchiveTarget
+                  setConfirmArchiveTarget(null)
+                  const endpoint = target.kind === 'group'
+                    ? `platform-groups/${encodeURIComponent(target.item.id)}/archive`
+                    : `platforms/${encodeURIComponent(target.item.id)}/archive`
+                  void act(`${target.kind}-archive`, endpoint, {})
+                },
+              }, `归档「${confirmArchiveTarget.item.name}」后，新需求将不再可选它，历史需求保留。`)
+            : null,
           h('div', { className: 'dsh-wb-dialog-actions' },
             h('button', { className: 'dsh-wb-btn', type: 'button', onClick: onClose }, '关闭'),
           ),
@@ -770,14 +847,20 @@
     }
 
     function DesignRolePacks({ value, onChange, disabled }) {
+      const toggleRole = (role) => {
+        if (disabled) return
+        onChange(value.includes(role) ? value.filter(item => item !== role) : [...value, role])
+      }
       return h('div', { className: 'row gap-2 wrap' },
         ['lead', 'product', 'design', 'dev', 'qa', 'admin'].map(role => h('div', {
           className: `ptog${value.includes(role) ? ' on' : ''}`,
           key: role,
           role: 'button',
           tabIndex: disabled ? -1 : 0,
+          'aria-pressed': value.includes(role),
           style: disabled ? { opacity: .6, pointerEvents: 'none' } : undefined,
-          onClick: () => onChange(value.includes(role) ? value.filter(item => item !== role) : [...value, role]),
+          onClick: () => toggleRole(role),
+          onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggleRole(role) } },
         }, h('span', { className: 'box' }), roleLabel(role))),
       )
     }
@@ -796,6 +879,7 @@
       const [form, setForm] = useState({ name: '', description: '', summary: '', content: '', rolePacks: ['product'], scope: canPlan ? 'global' : 'personal' })
       const [edit, setEdit] = useState({ description: '', rolePacks: [] })
       const [reviewForm, setReviewForm] = useState(null)
+      const [confirmArchiveSkill, setConfirmArchiveSkill] = useState(false)
 
       const load = useCallback(async () => {
         try {
@@ -816,6 +900,7 @@
       const selected = skills.find(skill => skill.id === selectedId) ?? null
       useEffect(() => {
         setReviewForm(null)
+        setConfirmArchiveSkill(false)
         if (selected === null) return
         setEdit({ description: selected.description, rolePacks: [...(selected.rolePacks ?? [])] })
       }, [selected?.id]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -830,6 +915,13 @@
           return (skill.rolePacks ?? []).includes(filter)
         })
       }, [skills, filter, query])
+
+      useEffect(() => {
+        if (visible.length === 0) return
+        if (selectedId === null || !visible.some(skill => skill.id === selectedId)) {
+          setSelectedId(visible[0].id)
+        }
+      }, [visible, selectedId])
 
       const act = useCallback(async (label, path, body, success) => {
         setBusy(label)
@@ -901,6 +993,11 @@
       const toggleArchive = async () => {
         if (selected === null || busy !== '') return
         const archived = selected.status === 'archived'
+        if (!archived && !confirmArchiveSkill) {
+          setConfirmArchiveSkill(true)
+          return
+        }
+        setConfirmArchiveSkill(false)
         const nextStatus = archived ? (selected.scope === 'global' || canPlan ? 'active' : 'pending_review') : 'archived'
         const ok = await act('archive', `skills/${encodeURIComponent(selected.id)}`, { status: nextStatus }, archived ? '技能已恢复' : '技能已归档')
         if (ok) await onReload()
@@ -917,6 +1014,8 @@
         design: skills.filter(skill => (skill.rolePacks ?? []).includes('design')).length,
         dev: skills.filter(skill => (skill.rolePacks ?? []).includes('dev')).length,
         qa: skills.filter(skill => (skill.rolePacks ?? []).includes('qa')).length,
+        pending: skills.filter(skill => skill.status === 'pending_review').length,
+        archived: skills.filter(skill => skill.status === 'archived').length,
       }
       const detail = mode === 'create'
         ? h('div', { className: 'detail' },
@@ -935,8 +1034,8 @@
               canPlan ? h('div', { className: 'field' },
                 h('div', { className: 'label' }, '发布范围'),
                 h('div', { className: 'row gap-2 wrap' },
-                  h('div', { className: `ptog${form.scope === 'global' ? ' on' : ''}`, role: 'button', tabIndex: 0, onClick: () => setForm(current => ({ ...current, scope: 'global' })) }, h('span', { className: 'box' }), '团队技能 · 直接发布'),
-                  h('div', { className: `ptog${form.scope === 'personal' ? ' on' : ''}`, role: 'button', tabIndex: 0, onClick: () => setForm(current => ({ ...current, scope: 'personal' })) }, h('span', { className: 'box' }), '个人技能 · 待审核'),
+                  h('div', { className: `ptog${form.scope === 'global' ? ' on' : ''}`, role: 'button', tabIndex: 0, 'aria-pressed': form.scope === 'global', onClick: () => setForm(current => ({ ...current, scope: 'global' })), onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setForm(current => ({ ...current, scope: 'global' })) } } }, h('span', { className: 'box' }), '团队技能 · 直接发布'),
+                  h('div', { className: `ptog${form.scope === 'personal' ? ' on' : ''}`, role: 'button', tabIndex: 0, 'aria-pressed': form.scope === 'personal', onClick: () => setForm(current => ({ ...current, scope: 'personal' })), onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setForm(current => ({ ...current, scope: 'personal' })) } } }, h('span', { className: 'box' }), '个人技能 · 待审核'),
                 ),
               ) : null,
               h('div', { className: 'field' }, h('div', { className: 'label' }, '技能正文', h('span', { className: 'req' }, '*')), h('textarea', { className: 'textarea', style: { minHeight: '220px' }, value: form.content, placeholder: '支持 Markdown', onChange: event => setForm(current => ({ ...current, content: event.target.value })) })),
@@ -979,9 +1078,9 @@
                   ),
                   h('div', { className: 'col gap-2', style: { alignItems: 'flex-end' } },
                     h(DesignChip, { tone: statusTone(selected.status), glyph: statusGlyph(selected.status) }, SKILL_STATUS_LABELS[selected.status] ?? selected.status),
-                    canEditSelected ? h('div', { className: 'row gap-3', title: selected.status === 'archived' ? '恢复技能' : '归档技能' },
-                      h('span', { className: 'tiny muted' }, selected.status === 'archived' ? '已归档' : '启用'),
-                      h('span', { className: `switch${selected.status === 'archived' ? '' : ' on'}`, role: 'button', tabIndex: 0, onClick: () => { void toggleArchive() }, onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); void toggleArchive() } } }),
+                    canEditSelected ? h('div', { className: 'row gap-3', title: selected.status === 'archived' ? '恢复技能' : confirmArchiveSkill ? '再次点击确认归档' : '归档技能' },
+                      h('span', { className: 'tiny muted' }, selected.status === 'archived' ? '已归档' : confirmArchiveSkill ? '确认归档？' : '启用'),
+                      h('span', { className: `switch${selected.status === 'archived' ? '' : ' on'}`, role: 'switch', 'aria-checked': selected.status !== 'archived', tabIndex: 0, onClick: () => { void toggleArchive() }, onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); void toggleArchive() } } }),
                     ) : null,
                   ),
                 ),
@@ -992,7 +1091,7 @@
                     h('dl', { className: 'kv' },
                       h('dt', null, '适用角色'), h('dd', null, (selected.rolePacks ?? []).length === 0 ? '通用' : (selected.rolePacks ?? []).map(role => h(DesignChip, { key: role, tone: 'plain' }, roleLabel(role)))),
                       h('dt', null, '发布范围'), h('dd', null, SKILL_SCOPE_LABELS[selected.scope] ?? selected.scope),
-                      h('dt', null, '最新版本'), h('dd', null, latest === undefined ? '还没有版本' : `v${latest.version} · ${relativeTime(latest.at)}`),
+                      h('dt', null, '最新版本'), h('dd', null, latest == null ? '还没有版本' : `v${latest.version} · ${relativeTime(latest.at)}`),
                     ),
                   ),
                   h('div', { className: 'detail-sec' },
@@ -1068,7 +1167,7 @@
         error !== '' ? h('div', { className: 'banner banner--mock', style: { marginBottom: '14px' } }, h(DesignIcon, { name: 'alert' }), h('span', null, error)) : null,
         h('div', { className: 'toolbar' },
           h('div', { className: 'seg' },
-            [['all', `全部 ${filteredCounts.all}`], ['product', `产品 ${filteredCounts.product}`], ['design', `设计 ${filteredCounts.design}`], ['dev', `开发 ${filteredCounts.dev}`], ['qa', `测试 ${filteredCounts.qa}`]].map(([key, label]) =>
+            [['all', `全部 ${filteredCounts.all}`], ['product', `产品 ${filteredCounts.product}`], ['design', `设计 ${filteredCounts.design}`], ['dev', `开发 ${filteredCounts.dev}`], ['qa', `测试 ${filteredCounts.qa}`], ['pending', `待审核 ${filteredCounts.pending}`], ['archived', `已归档 ${filteredCounts.archived}`]].map(([key, label]) =>
               h('button', { key, type: 'button', className: filter === key ? 'active' : '', onClick: () => setFilter(key) }, label)),
           ),
           h('div', { className: 'spacer' }),
@@ -1081,7 +1180,7 @@
         h('div', { className: 'skill-layout' },
           h('div', { className: 'skill-list' },
             loading
-              ? h('div', { className: 'empty-page', style: { padding: '30px 16px' } }, h(DesignIcon, { name: 'refresh', size: 22 }), h('b', null, '正在读取技能'))
+              ? h('div', { className: 'empty-page', style: { padding: '30px 16px' } }, h(DesignIcon, { name: 'refresh', size: 22, className: 'ic is-spinning' }), h('b', null, '正在读取技能'))
               : visible.length === 0
                 ? h('div', { className: 'empty-page', style: { padding: '30px 16px' } }, h(DesignIcon, { name: 'skills', size: 22 }), h('b', null, '没有匹配技能'), h('span', null, '换个筛选或搜索词。'))
                 : visible.map(skill => {
