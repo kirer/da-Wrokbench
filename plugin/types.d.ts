@@ -145,6 +145,22 @@ export interface SessionRecord {
   own?: boolean
 }
 
+export interface DevSelfTest {
+  id: string
+  command: string
+  status: 'passed' | 'failed' | 'skipped'
+  output: string
+  at: string
+}
+
+export interface DevWorkspaceStatus {
+  workspacePath: string
+  branch: string
+  changes: Array<{ status: string; path: string }>
+  changedFiles: number
+  workspaceInitializedAt?: string | null
+}
+
 export interface DevTask {
   id: string
   platformId: string
@@ -159,6 +175,11 @@ export interface DevTask {
   actualDays?: number | null
   blockedReason?: string | null
   branch?: string | null
+  workspacePath?: string | null
+  workspaceInitializedAt?: string | null
+  selfTests?: DevSelfTest[]
+  handoffSummary?: string
+  handoffAt?: string | null
   mrUrl?: string | null
   pipelineStatus?: string | null
   pipelineUrl?: string | null

@@ -352,6 +352,22 @@ pub struct SessionRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DevSelfTest {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub command: String,
+    /// passed | failed | skipped
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DevTask {
     pub id: String,
     pub platform_id: String,
@@ -382,6 +398,17 @@ pub struct DevTask {
     pub blocked_reason: Option<String>,
     #[serde(default)]
     pub branch: Option<String>,
+    /// 仓库路径，相对于需求目录；服务端只存相对路径，绝不存宿主绝对路径。
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    #[serde(default)]
+    pub workspace_initialized_at: Option<String>,
+    #[serde(default)]
+    pub self_tests: Vec<DevSelfTest>,
+    #[serde(default)]
+    pub handoff_summary: String,
+    #[serde(default)]
+    pub handoff_at: Option<String>,
     #[serde(default)]
     pub mr_url: Option<String>,
     #[serde(default)]
@@ -527,6 +554,11 @@ impl Requirement {
                     actual_days: None,
                     blocked_reason: None,
                     branch: None,
+                    workspace_path: None,
+                    workspace_initialized_at: None,
+                    self_tests: Vec::new(),
+                    handoff_summary: String::new(),
+                    handoff_at: None,
                     mr_url: None,
                     pipeline_status: None,
                     pipeline_url: None,

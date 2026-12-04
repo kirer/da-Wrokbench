@@ -64,7 +64,10 @@ const server = http.createServer(async (req, res) => {
           { userid: 'mock-dev-1', name: '钉钉开发甲', title: '工程师', dept_id_list: [2] },
           { userid: 'mock-design-1', name: '钉钉设计乙', title: '设计师', dept_id_list: [2] },
         ]
-      : [{ userid: 'mock-lead-1', name: '钉钉负责人', title: '负责人', dept_id_list: [1] }]
+      : [{
+          userid: 'mock-lead-1', name: '钉钉负责人', title: '负责人', dept_id_list: [1],
+          unionId: 'mock-union-lead-1', mobile: '13800000001',
+        }]
     return send(res, 200, { errcode: 0, errmsg: 'ok', result: { list, has_more: false } })
   }
   if (url.pathname === '/topapi/message/corpconversation/asyncsend_v2') {

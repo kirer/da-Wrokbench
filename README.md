@@ -72,6 +72,10 @@ docker compose up -d --build
   后端构建镜像、Node 与 Postgres 基础镜像都会使用该前缀。默认留空。
 - 构建默认使用阿里云 Debian 源和 rsproxy Rust 源；可用 `APT_MIRROR`、`CARGO_REGISTRY_MIRROR` 覆盖。
 
+### 开发阶段工作台
+
+开发认领后可在需求卡片中绑定本地 Git 仓库、查看未提交变更、记录实现说明、自测结果和阻塞，并在完成后提测给测试角色。代码仍由 DSH 会话修改，分支、MR 和流水线由 GitLab 管理，工作台不做在线 IDE。完整流程见 [开发交付工作台](docs/开发交付工作台.md)。
+
 ### 2. 安装并启动插件（桌面 / 非容器）
 
 ```bash

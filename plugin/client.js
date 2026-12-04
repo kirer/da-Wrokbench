@@ -2141,6 +2141,14 @@ window.__ModuleLoader__.load({
 .dsh-wb-input{width:100%;height:34px;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);padding:0 10px;font:inherit;font-size:13px;outline:none}
 .dsh-wb-input:focus{border-color:var(--dsw-alias-border-selected);box-shadow:0 0 0 2px var(--dsw-alias-brand-primary-dimmed,rgba(90,140,255,.18))}
 .dsh-wb-dialog-err{margin-top:9px;color:var(--dsw-alias-state-error-primary);font-size:11.5px;line-height:1.45}
+.dsh-wb-dev-dialog{width:min(680px,100%)}
+.dsh-wb-dev-dialog .dsh-wb-field{display:flex;flex-direction:column;gap:5px;margin-top:11px;font-size:11.5px;color:var(--dsw-alias-label-secondary)}
+.dsh-wb-dev-status{padding:10px;border:1px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-base);font-size:12px}
+.dsh-wb-dev-status>div{display:flex;justify-content:space-between;gap:12px}
+.dsh-wb-dev-status pre{margin:8px 0 0;max-height:160px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;color:var(--dsw-alias-label-tertiary)}
+.dsh-wb-dev-test-form{display:grid;grid-template-columns:minmax(0,1fr) 90px auto;gap:6px;margin-top:8px}
+.dsh-wb-dev-dialog .dsh-wb-testrow code{font-size:11px;overflow-wrap:anywhere}
+.dsh-wb-dev-dialog .dsh-wb-textarea{min-height:110px}
 .dsh-wb-dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 .dsh-wb-shot-dialog{width:min(1200px,100%);height:calc(100dvh - 48px);display:flex;flex-direction:column;overflow:hidden;border-radius:var(--dsw-radius-lg,10px);border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);box-shadow:var(--dsw-elevation-prominent,0 24px 70px rgba(0,0,0,.45))}
 .dsh-wb-shot-dialog-head{display:flex;align-items:center;gap:10px;padding:9px 14px;border-bottom:1px solid var(--dsw-alias-border-l1)}
@@ -6481,6 +6489,90 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function DevWorkspaceDialog({ requirement, task, platform, workspace, busy, error, onClose, onSave, onOpen }) {
+      const modal = useModalBehavior(onClose, !busy)
+      const [workspacePath, setWorkspacePath] = useState(task?.workspacePath ?? 'repos/' + platform.id)
+      const [branch, setBranch] = useState(workspace?.branch ?? task?.branch ?? '')
+      return h('div', { className: 'dsh-wb-overlay', ...modal.overlayProps },
+        h('form', {
+          className: 'dsh-wb-dialog dsh-wb-dev-dialog', ...modal.dialogProps,
+          onSubmit: event => { event.preventDefault(); onSave(workspacePath, branch) },
+        },
+          h('h2', { id: modal.titleId }, `开发工作区 · ${platform.name}`),
+          h('p', null, '仓库放在需求目录内。这里只保存相对路径，代码继续由 DSH 会话修改，分支和 MR 交给 GitLab。'),
+          workspace !== null ? h('div', { className: 'dsh-wb-dev-status' },
+            h('div', null, h('b', null, workspace.branch || '游离 HEAD'), h('span', null, `${workspace.changedFiles} 个未提交文件`)),
+            workspace.changes.length === 0 ? h('p', null, '工作区干净。')
+              : h('pre', null, workspace.changes.slice(0, 20).map(item => `${item.status} ${item.path}`).join('\n')),
+          ) : null,
+          h('label', { className: 'dsh-wb-field' }, h('span', null, '仓库相对路径'),
+            h('input', { className: 'dsh-wb-input', value: workspacePath, placeholder: 'repos/trade-server', onChange: event => setWorkspacePath(event.target.value) }),
+          ),
+          h('label', { className: 'dsh-wb-field' }, h('span', null, '当前分支（可选）'),
+            h('input', { className: 'dsh-wb-input', value: branch, placeholder: 'feature/S11-008-trade-server', onChange: event => setBranch(event.target.value) }),
+          ),
+          h('div', { className: 'dsh-wb-note', style: { marginTop: '8px' } }, '保存前会检查目录确实是 Git 仓库根目录，且没有通过符号链接越出需求目录。'),
+          error !== '' ? h('div', { className: 'dsh-wb-dialog-err' }, error) : null,
+          h('div', { className: 'dsh-wb-dialog-actions' },
+            h('button', { className: 'dsh-wb-btn', type: 'button', disabled: busy, onClick: onClose }, '取消'),
+            task?.workspacePath && typeof onOpen === 'function'
+              ? h('button', { className: 'dsh-wb-btn', type: 'button', disabled: busy, onClick: onOpen }, '打开工作区') : null,
+            h('button', { className: 'dsh-wb-btn dsh-wb-btn--primary', type: 'submit', disabled: busy || workspacePath.trim() === '' }, busy ? '检查中…' : '保存工作区'),
+          ),
+        ),
+      )
+    }
+
+    function DevHandoffDialog({ requirement, task, platform, busy, error, onClose, onSubmit }) {
+      const modal = useModalBehavior(onClose, !busy)
+      const [summary, setSummary] = useState(task?.handoffSummary ?? '')
+      const [blocker, setBlocker] = useState(task?.blockedReason ?? '')
+      const [tests, setTests] = useState(task?.selfTests ?? [])
+      const [command, setCommand] = useState('')
+      const [result, setResult] = useState('passed')
+      const [output, setOutput] = useState('')
+      const addTest = () => {
+        if (command.trim() === '') return
+        const next = [...tests.filter(item => item.command !== command.trim()), { id: `draft-${Date.now()}`, command: command.trim(), status: result, output: output.trim(), at: new Date().toISOString() }]
+        setTests(next.slice(-20)); setCommand(''); setOutput('')
+      }
+      const passed = tests.filter(item => item.status === 'passed').length
+      const failed = tests.filter(item => item.status === 'failed').length
+      return h('div', { className: 'dsh-wb-overlay', ...modal.overlayProps },
+        h('form', {
+          className: 'dsh-wb-dialog dsh-wb-dev-dialog', ...modal.dialogProps,
+          onSubmit: event => { event.preventDefault(); onSubmit(summary, blocker, tests) },
+        },
+          h('h2', { id: modal.titleId }, `提测 · ${platform.name}`),
+          h('p', null, '实现说明和自测结果会随提测通知发给测试角色。这里只记录已经执行的结果，不会自动运行命令。'),
+          h('label', { className: 'dsh-wb-field' }, h('span', null, '提测摘要'),
+            h('textarea', { className: 'dsh-wb-textarea', value: summary, placeholder: '实现了什么、影响范围、注意事项和风险', onChange: event => setSummary(event.target.value) }),
+          ),
+          h('div', { className: 'dsh-wb-subhead' }, `自测结果（${tests.length} 项，通过 ${passed}，失败 ${failed}）`),
+          tests.map(item => h('div', { className: 'dsh-wb-testrow', key: item.command },
+            h('span', { className: `state is-${item.status}` }, item.status === 'passed' ? '通过' : item.status === 'failed' ? '失败' : '跳过'),
+            h('div', { className: 'dsh-wb-testrow-main' }, h('code', null, item.command), h('span', null, item.output || '无输出')),
+            h('button', { className: 'dsh-wb-btn dsh-wb-btn--ghost dsh-wb-btn--sm', type: 'button', onClick: () => setTests(current => current.filter(test => test.command !== item.command)) }, '移除'),
+          )),
+          h('div', { className: 'dsh-wb-dev-test-form' },
+            h('input', { className: 'dsh-wb-input', value: command, placeholder: '例如 npm test', onChange: event => setCommand(event.target.value) }),
+            h('select', { className: 'dsh-wb-select', value: result, onChange: event => setResult(event.target.value) },
+              h('option', { value: 'passed' }, '通过'), h('option', { value: 'failed' }, '失败'), h('option', { value: 'skipped' }, '跳过')),
+            h('button', { className: 'dsh-wb-btn', type: 'button', onClick: addTest, disabled: command.trim() === '' }, '添加'),
+          ),
+          h('input', { className: 'dsh-wb-input', style: { marginTop: '6px' }, value: output, placeholder: '关键输出或失败原因（可选）', onChange: event => setOutput(event.target.value) }),
+          h('label', { className: 'dsh-wb-field', style: { marginTop: '10px' } }, h('span', null, '阻塞原因（可选）'),
+            h('input', { className: 'dsh-wb-input', value: blocker, placeholder: '留空表示没有阻塞', onChange: event => setBlocker(event.target.value) }),
+          ),
+          error !== '' ? h('div', { className: 'dsh-wb-dialog-err' }, error) : null,
+          h('div', { className: 'dsh-wb-dialog-actions' },
+            h('button', { className: 'dsh-wb-btn', type: 'button', disabled: busy, onClick: onClose }, '取消'),
+            h('button', { className: 'dsh-wb-btn dsh-wb-btn--primary', type: 'submit', disabled: busy || summary.trim() === '' || tests.length === 0 }, busy ? '正在创建 MR…' : '完成开发并提测'),
+          ),
+        ),
+      )
+    }
+
     // 认领 / 改工期共用同一个对话框：以「人天」为准，改结束日期就反推人天。
     // 起始日取这条 claim 已有的计划开始日，否则取迭代开始日（和服务端排期口径一致）。
     function WorkPlanDialog({ title, target, requirement, state, busy, error, onSubmit, onClose }) {
@@ -6573,7 +6665,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function RequirementPageView({ ctx, state, requirement, onOpenPrototype, onOpenDesignCanvas, onJoinRequirement, onResetDesign, onReload, prototypeVersionFocus = null, onPrototypeVersionFocusDone = null }) {
+    function RequirementPageView({ ctx, state, requirement, onOpenPrototype, onOpenDesignCanvas, onOpenDevWorkspace, onJoinRequirement, onResetDesign, onReload, devWorkspacePrompt = null, onDevWorkspacePromptDone = null, prototypeVersionFocus = null, onPrototypeVersionFocusDone = null }) {
       usePreviewTickets([requirement.id])
       // 需求页的缩略图直接在弹层里放大看，不再依赖会话右栏。
       const [shotPreview, setShotPreview] = useState(null)
@@ -6581,6 +6673,16 @@ window.__ModuleLoader__.load({
       const [planTarget, setPlanTarget] = useState(null)
       const [planBusy, setPlanBusy] = useState(false)
       const [planError, setPlanError] = useState('')
+      const [devWorkspaceTarget, setDevWorkspaceTarget] = useState(null)
+      const [devWorkspaceStatus, setDevWorkspaceStatus] = useState(null)
+      const [devHandoffTarget, setDevHandoffTarget] = useState(null)
+      const [devBusy, setDevBusy] = useState(false)
+      const [devError, setDevError] = useState('')
+      useEffect(() => {
+        if (devWorkspacePrompt === null) return
+        setDevError(''); setDevWorkspaceStatus(null); setDevWorkspaceTarget(devWorkspacePrompt.platformId)
+        onDevWorkspacePromptDone?.()
+      }, [devWorkspacePrompt])
       // 认领卡片只有一个加号；点开列出当前身份能接的位置，选完再填工期。
       // 不用 document 级监听收起：DSH 的 slot 沙箱里没有 addEventListener，改用透明挡板。
       const [claimMenuOpen, setClaimMenuOpen] = useState(false)
@@ -7026,9 +7128,12 @@ window.__ModuleLoader__.load({
         const pipelineUrl = safeHttpUrl(task?.pipelineUrl)
         const mrHref = gitlabLive ? mrUrl : ''
         const pipelineHref = gitlabLive ? pipelineUrl : ''
-        // 卡片上直接写清卡在哪：流水线失败、设计没交付、没提交 MR。
+        // 卡片上直接写清卡在哪：流水线失败、设计没交付、没提交 MR、本地仓库/自测未就绪。
         // 认领本身不再是阻塞项：没被认领的端根本不出卡片，认领入口在下面统一给。
         const blockers = []
+        if (!task?.workspacePath) blockers.push(h(DesignChip, { key: 'workspace', tone: 'warn' }, '未配置仓库'))
+        if (task?.workspacePath && (task.selfTests ?? []).length === 0 && task.status !== 'done') blockers.push(h(DesignChip, { key: 'tests', tone: 'warn' }, '待自测'))
+        if (task?.blockedReason) blockers.push(h(DesignChip, { key: 'blocked', tone: 'block', glyph: '!' }, task.blockedReason))
         if (task?.pipelineStatus === 'failed') blockers.push(h(DesignChip, { key: 'pipeline', tone: 'block', glyph: '!' }, '流水线失败'))
         if (!['delivered', 'not_needed'].includes(requirement.designStatus)) blockers.push(h(DesignChip, { key: 'design', tone: 'warn' }, '设计未交付'))
         if (task?.status === 'done' && !task.mrUrl) blockers.push(h(DesignChip, { key: 'mr', tone: 'warn' }, '未提交 MR'))
@@ -7055,6 +7160,15 @@ window.__ModuleLoader__.load({
               `估 ${dayCount(estimateDays)} 人天`
               + (usedDays === null ? '' : ` · 已用 ${dayCount(Math.max(usedDays, 0.1))} 天`),
             ),
+            h('dt', null, '工作区'),
+            h('dd', null, task?.workspacePath
+              ? h('span', { className: 'dsh-wb-branch', title: '需求目录下的仓库路径' }, task.workspacePath)
+              : '尚未配置'),
+            h('dt', null, '自测'),
+            h('dd', null, (task.selfTests ?? []).length === 0 ? '未记录'
+              : `${task.selfTests.length} 项 · ${task.selfTests.filter(test => test.status === 'passed').length} 通过 · ${task.selfTests.filter(test => test.status === 'failed').length} 失败`),
+            task?.handoffSummary ? h('dt', null, '提测说明') : null,
+            task?.handoffSummary ? h('dd', null, task.handoffSummary) : null,
             h('dt', null, '关键产物'),
             h('dd', null,
               mrHref !== ''
@@ -7084,7 +7198,23 @@ window.__ModuleLoader__.load({
             h('dt', null, '依赖/阻塞'),
             h('dd', null, blockers.length > 0 ? blockers : '无'),
           ),
-          actions: [planButton('dev', platform.id, task?.assigneeId, `plan-dev-${platform.id}`)].filter(Boolean),
+          actions: [
+            planButton('dev', platform.id, task?.assigneeId, `plan-dev-${platform.id}`),
+            task?.assigneeId === me.id || canPlan
+              ? h('button', { className: 'pact', type: 'button', key: `workspace-${platform.id}`, onClick: () => {
+                  setDevError(''); setDevWorkspaceStatus(null); setDevWorkspaceTarget(platform.id)
+                  if (task?.workspacePath) {
+                    api(`dev-workspace?requirementId=${encodeURIComponent(requirement.id)}&platformId=${encodeURIComponent(platform.id)}`)
+                      .then(body => setDevWorkspaceStatus(body.workspace))
+                      .catch(reason => setDevError(reason instanceof Error ? reason.message : String(reason)))
+                  }
+                } }, h(DesignIcon, { name: 'folder', size: 13 }), task?.workspacePath ? '工作区' : '配置仓库')
+              : null,
+            task?.assigneeId === me.id || canPlan
+              ? h('button', { className: 'pact', type: 'button', key: `handoff-${platform.id}`, onClick: () => { setDevError(''); setDevHandoffTarget(platform.id) } },
+                  h(DesignIcon, { name: 'check-circle', size: 13 }), task?.status === 'done' ? '查看提测' : '提测')
+              : null,
+          ].filter(Boolean),
         })
       }
       // 认领：发布之后各端自己认领，产品不预先分配端和人；认领时顺手填工期（可留空）。
@@ -7127,6 +7257,32 @@ window.__ModuleLoader__.load({
         setPlanError('')
       }
       const closePlan = () => { if (!planBusy) setPlanTarget(null) }
+      const saveDevWorkspace = async (platformId, workspacePath, branch) => {
+        if (devBusy) return
+        setDevBusy(true); setDevError('')
+        try {
+          await api('dev-workspace', { method: 'POST', body: JSON.stringify({ requirementId: requirement.id, platformId, workspacePath, branch }) })
+          setDevWorkspaceTarget(null)
+          await onReload?.()
+        } catch (reason) {
+          setDevError(reason instanceof Error ? reason.message : String(reason))
+        } finally { setDevBusy(false) }
+      }
+      const submitDevHandoff = async (platformId, summary, blocker, tests) => {
+        if (devBusy) return
+        setDevBusy(true); setDevError('')
+        try {
+          await api('dev-blocker', { method: 'POST', body: JSON.stringify({ requirementId: requirement.id, platformId, reason: blocker }) })
+          await api('dev-self-tests', { method: 'POST', body: JSON.stringify({ requirementId: requirement.id, platformId, tests }) })
+          await api(`requirements/${encodeURIComponent(requirement.id)}/dev-finish`, {
+            method: 'POST', body: JSON.stringify({ platformId, note: summary, handoffSummary: summary }),
+          })
+          setDevHandoffTarget(null)
+          await onReload?.()
+        } catch (reason) {
+          setDevError(reason instanceof Error ? reason.message : String(reason))
+        } finally { setDevBusy(false) }
+      }
       // 认领走 joinRequirement（认领 + 准备本人会话 + 刷新）；改工期只写排期。
       const submitPlan = plan => {
         if (planBusy || planTarget === null) return
@@ -7513,6 +7669,30 @@ window.__ModuleLoader__.load({
               error: planError,
               onSubmit: submitPlan,
               onClose: closePlan,
+            })
+          : null,
+        devWorkspaceTarget !== null
+          ? h(DevWorkspaceDialog, {
+              requirement,
+              task: devTasks.find(task => task.platformId === devWorkspaceTarget),
+              platform: (state.platforms ?? []).find(platform => platform.id === devWorkspaceTarget),
+              workspace: devWorkspaceStatus,
+              busy: devBusy,
+              error: devError,
+              onClose: () => { if (!devBusy) setDevWorkspaceTarget(null) },
+              onSave: (workspacePath, branch) => saveDevWorkspace(devWorkspaceTarget, workspacePath, branch),
+              onOpen: () => onOpenDevWorkspace?.(requirement, devWorkspaceTarget),
+            })
+          : null,
+        devHandoffTarget !== null
+          ? h(DevHandoffDialog, {
+              requirement,
+              task: devTasks.find(task => task.platformId === devHandoffTarget),
+              platform: (state.platforms ?? []).find(platform => platform.id === devHandoffTarget),
+              busy: devBusy,
+              error: devError,
+              onClose: () => { if (!devBusy) setDevHandoffTarget(null) },
+              onSubmit: (summary, blocker, tests) => submitDevHandoff(devHandoffTarget, summary, blocker, tests),
             })
           : null,
         resetDesignOpen
@@ -8029,7 +8209,24 @@ window.__ModuleLoader__.load({
           return
         }
         showToast(`已加入 ${requirement.code}，${label}会话已打开`, false)
+        setDevWorkspacePrompt({ platformId: target.platformId })
       }, [ctx, state, workbench, showToast])
+
+      const openDevWorkspace = useCallback(async (requirement, platformId) => {
+        try {
+          const result = await api('dev-workspace?' + new URLSearchParams({ requirementId: requirement.id, platformId }))
+          const workspacePath = result.workspace?.localPath
+          if (typeof workspacePath !== 'string' || workspacePath === '') {
+            showToast('容器里的仓库在 DSH 容器内；请在开发会话中使用 workbench_dev_setup 和 workbench_dev_status。', true)
+            return
+          }
+          await ctx.uiWorkspace?.openWorkspace?.(workspacePath)
+        } catch (reason) {
+          showToast(reason instanceof Error ? reason.message : String(reason), true)
+        }
+      }, [api, ctx, showToast])
+
+      const [devWorkspacePrompt, setDevWorkspacePrompt] = useState(null)
 
       const openRequirement = useCallback(async (requirementId) => {
         if (state === null) return
@@ -8423,6 +8620,9 @@ window.__ModuleLoader__.load({
             onOpenPrototype: openPrototypeCanvas,
             onOpenDesignCanvas: openDesignCanvas,
             onJoinRequirement: joinRequirement,
+            onOpenDevWorkspace: openDevWorkspace,
+            devWorkspacePrompt,
+            onDevWorkspacePromptDone: () => setDevWorkspacePrompt(null),
             onResetDesign: resetDesign,
             onReload: workbench.reload,
             prototypeVersionFocus,

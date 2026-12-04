@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // DSH host BFF 回归测试：同源 Cookie、身份转发、本地文件夹校验、代理白名单。
 // 依赖已构建的 server/target/debug/dsh-workbench-server；会启动临时 Rust 服务端。
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
@@ -134,7 +134,13 @@ try {
   const mod = await import('../plugin/index.js')
   const local = mod.__test.loadLocal()
   const handler = mod.__test.makeRoute(local)
-  const server = http.createServer((req, res) => { handler(req, res) })
+  const server = http.createServer((req, res) => {
+    if (req.headers['x-workbench-test-remote'] === '1') {
+      // 仅让指定请求模拟容器转发；其余请求保留真实回环对端，覆盖桌面端分支。
+      Object.defineProperty(req, 'socket', { value: { remoteAddress: '172.17.0.4' }, configurable: true })
+    }
+    handler(req, res)
+  })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   bff = { server, base: `http://127.0.0.1:${server.address().port}` }
 
@@ -488,6 +494,138 @@ try {
     method: 'DELETE', cookie: lisiCookie, headers: { origin: bff.base },
   })
   check('改名后的目录不随需求删除', renamedDelete.status === 200 && fs.existsSync(path.join(customFolder, 'keep.txt')), customFolder)
+
+  console.log('== 开发工作区：本机 Git 校验、权限与响应脱敏 ==')
+  const workspaceRequirement = await jsonFetch('/dsh-workbench/api/requirements', {
+    method: 'POST', cookie: lisiCookie, headers: browserLoginHeaders, body: { title: '开发工作区 BFF 测试' },
+  })
+  const workspaceId = workspaceRequirement.data?.requirement?.id ?? ''
+  const workspaceState = await jsonFetch('/dsh-workbench/api/state', { cookie: lisiCookie })
+  const workspaceRequirementData = (workspaceState.data?.requirements ?? []).find(item => item.id === workspaceId)
+  const workspaceDir = String(workspaceRequirementData?.folderPath ?? '')
+  check('开发工作区测试需求已创建', workspaceId !== '' && workspaceDir !== '', workspaceRequirement.text)
+  if (workspaceId !== '' && workspaceDir !== '') {
+    const workspaceSessionRoot = path.join(WORKBENCH_BASE, 'lisi', 'ITER-WORKSPACE')
+    fs.mkdirSync(workspaceSessionRoot, { recursive: true })
+    const workspaceSession = await jsonFetch(`/dsh-workbench/api/requirements/${encodeURIComponent(workspaceId)}/sessions`, {
+      method: 'POST',
+      cookie: lisiCookie,
+      headers: browserLoginHeaders,
+      body: {
+        type: 'requirement',
+        label: '工作区测试会话',
+        dshSessionId: 'bff-workspace-session',
+        workspaceId: 'bff-workspace',
+        folderPath: workspaceSessionRoot,
+      },
+    })
+    check('工作区测试需求已关联会话', workspaceSession.status === 200, workspaceSession.text.slice(0, 160))
+    const workspaceBind = await jsonFetch(`/dsh-workbench/api/requirements/${encodeURIComponent(workspaceId)}/bind`, {
+      method: 'POST', cookie: lisiCookie, headers: browserLoginHeaders,
+      body: { sessionRecordId: workspaceSession.data?.requirement?.sessions?.find(item => item.label === '工作区测试会话')?.id },
+    })
+    check('工作区测试需求已完成会话绑定', workspaceBind.status === 200, workspaceBind.text.slice(0, 160))
+    const submitWorkspace = await jsonFetch(`/dsh-workbench/api/requirements/${encodeURIComponent(workspaceId)}/submit`, {
+      method: 'POST', cookie: lisiCookie, headers: browserLoginHeaders, body: { summary: '工作区测试发布' },
+    })
+    check('工作区测试需求已发布', submitWorkspace.status === 200 && submitWorkspace.data?.requirement?.status === 'published', submitWorkspace.text.slice(0, 160))
+    // 内置产品账号没有平台开发权限；用管理员验证 BFF 本机检查和响应契约。
+    const adminLogin = await jsonFetch('/dsh-workbench/api/auth/mock', { method: 'POST', headers: browserLoginHeaders, body: { userId: 'admin' } })
+    const adminCookie = adminLogin.cookie
+    const claimWorkspace = await jsonFetch(`/dsh-workbench/api/requirements/${encodeURIComponent(workspaceId)}/dev-claim`, {
+      method: 'POST', cookie: adminCookie, headers: browserLoginHeaders, body: { platformId: 'trade-server', estimateDays: 2 },
+    })
+    check('管理员可认领工作区测试平台', claimWorkspace.status === 200, claimWorkspace.text.slice(0, 160))
+    const adminState = await jsonFetch('/dsh-workbench/api/state', { cookie: adminCookie })
+    const adminRequirement = (adminState.data?.requirements ?? []).find(item => item.id === workspaceId)
+    const adminDir = String(adminRequirement?.folderPath ?? '')
+    check('管理员可查看已发布的工作区测试需求', adminDir !== '', workspaceId)
+    if (adminDir !== '') {
+      const git = (...args) => execFileSync('git', args, { cwd: adminDir, stdio: 'pipe' })
+      const repoRelative = 'repos/trade-server'
+      const repo = path.join(adminDir, ...repoRelative.split('/'))
+      fs.mkdirSync(repo, { recursive: true })
+      check('测试仓库初始化成功', (() => {
+        try { git('init', repoRelative); return true } catch { return false }
+      })())
+      fs.writeFileSync(path.join(repo, 'README.md'), 'workspace test\n')
+      fs.writeFileSync(path.join(repo, '.gitignore'), 'ignored.txt\n')
+      const badRepoCases = [
+        ['拒绝绝对工作区路径', os.tmpdir()],
+        ['拒绝工作区路径穿越', '../outside'],
+        ['拒绝隐藏工作区目录', '.git'],
+        ['拒绝密钥工作区目录', '.env'],
+        ['拒绝过深工作区路径', 'a/b/c/d/e'],
+        ['拒绝控制字符工作区路径', 'repos/trade\nserver'],
+      ]
+      for (const [label, value] of badRepoCases) {
+        const rejected = await jsonFetch('/dsh-workbench/api/dev-workspace', {
+          method: 'POST', cookie: adminCookie, headers: browserLoginHeaders,
+          body: { requirementId: workspaceId, platformId: 'trade-server', workspacePath: value },
+        })
+        check(label, rejected.status === 400, `HTTP ${rejected.status} ${rejected.text.slice(0, 120)}`)
+      }
+      const missingRepo = await jsonFetch('/dsh-workbench/api/dev-workspace', {
+        method: 'POST', cookie: adminCookie, headers: browserLoginHeaders,
+        body: { requirementId: workspaceId, platformId: 'trade-server', workspacePath: 'repos/missing' },
+      })
+      check('不存在的本机仓库被拒绝', missingRepo.status === 404, `HTTP ${missingRepo.status} ${missingRepo.text.slice(0, 120)}`)
+      fs.mkdirSync(path.join(repo, 'src'), { recursive: true })
+      const nestedRepo = await jsonFetch('/dsh-workbench/api/dev-workspace', {
+        method: 'POST', cookie: adminCookie, headers: browserLoginHeaders,
+        body: { requirementId: workspaceId, platformId: 'trade-server', workspacePath: `${repoRelative}/src` },
+      })
+      check('只接受 Git 仓库根目录', nestedRepo.status === 400, `HTTP ${nestedRepo.status} ${nestedRepo.text.slice(0, 120)}`)
+      const setup = await jsonFetch('/dsh-workbench/api/dev-workspace', {
+        method: 'POST', cookie: adminCookie, headers: browserLoginHeaders,
+        body: { requirementId: workspaceId, platformId: 'trade-server', workspacePath: repoRelative },
+      })
+      const workspaceTask = setup.data?.requirement?.devTasks?.find(item => item.platformId === 'trade-server')
+      check('合法工作区绑定成功', setup.status === 200 && workspaceTask?.workspacePath === repoRelative, setup.text.slice(0, 200))
+      check('工作区初始化时间落库', typeof workspaceTask?.workspaceInitializedAt === 'string' && workspaceTask.workspaceInitializedAt !== '')
+      check('绑定工作区不写本机绝对路径', !setup.text.includes(adminDir), setup.text.slice(0, 200))
+
+      const workspaceGet = await jsonFetch(
+        `/dsh-workbench/api/dev-workspace?requirementId=${encodeURIComponent(workspaceId)}&platformId=trade-server`,
+        { cookie: adminCookie, headers: { 'x-workbench-test-remote': '1' } },
+      )
+      const workspace = workspaceGet.data?.workspace
+      const expectedChanges = [
+        { status: '??', path: '.gitignore' },
+        { status: '??', path: 'README.md' },
+      ]
+      check(
+        'GET 返回分支、未提交文件、计数与初始化时间',
+        workspaceGet.status === 200
+          && workspace?.workspacePath === repoRelative
+          && typeof workspace?.branch === 'string'
+          && workspace.changedFiles === expectedChanges.length
+          && JSON.stringify(workspace?.changes) === JSON.stringify(expectedChanges)
+          && workspace?.workspaceInitializedAt === workspaceTask?.workspaceInitializedAt,
+        workspaceGet.text.slice(0, 300),
+      )
+      check('GET 工作区不泄漏 localPath 或需求目录', workspace?.localPath === undefined && !workspaceGet.text.includes(adminDir), workspaceGet.text.slice(0, 200))
+      const missingQuery = await jsonFetch('/dsh-workbench/api/dev-workspace?requirementId=req-x', { cookie: adminCookie })
+      check('GET 缺少平台 ID 返回 400', missingQuery.status === 400, `HTTP ${missingQuery.status}`)
+
+      // BFF 的查看权限与后端写入权限是两层门禁；QA 即便通过后端权限也不能读管理员本机目录。
+      const qaWorkspaceGet = await jsonFetch(
+        `/dsh-workbench/api/dev-workspace?requirementId=${encodeURIComponent(workspaceId)}&platformId=trade-server`,
+        { cookie: lisiCookie },
+      )
+      check('其他普通角色不能查看开发工作区', qaWorkspaceGet.status === 403, `HTTP ${qaWorkspaceGet.status} ${qaWorkspaceGet.text.slice(0, 120)}`)
+      const qaWorkspacePost = await jsonFetch('/dsh-workbench/api/dev-workspace', {
+        method: 'POST', cookie: lisiCookie, headers: browserLoginHeaders,
+        body: { requirementId: workspaceId, platformId: 'trade-server', workspacePath: repoRelative },
+      })
+      check('其他普通角色不能写入开发工作区', qaWorkspacePost.status === 403, `HTTP ${qaWorkspacePost.status} ${qaWorkspacePost.text.slice(0, 120)}`)
+      const missingWorkspaceGet = await jsonFetch(
+        `/dsh-workbench/api/dev-workspace?requirementId=${encodeURIComponent(workspaceId)}&platformId=user-server`,
+        { cookie: adminCookie },
+      )
+      check('不存在的开发任务返回 404', missingWorkspaceGet.status === 404, `HTTP ${missingWorkspaceGet.status}`)
+    }
+  }
 
   console.log()
   if (fail !== 0) {

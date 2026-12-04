@@ -283,9 +283,10 @@ impl AppState {
                 crate::pg::insert_revoked(pool, jti, expires_at).await?;
             }
         }
-        let mut revoked = self.revoked.lock().map_err(|_| {
-            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "令牌吊销状态异常")
-        })?;
+        let mut revoked = self
+            .revoked
+            .lock()
+            .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "令牌吊销状态异常"))?;
         revoked.insert(jti.to_string(), expires_at);
         Ok(())
     }
@@ -361,7 +362,12 @@ pub(crate) async fn bearer_admin_authorized(parts: &Parts, state: &AppState) -> 
     ) else {
         return false;
     };
-    if !data.claims.jti.is_empty() && state.is_revoked(&data.claims.jti, unix_now()).await.unwrap_or(true) {
+    if !data.claims.jti.is_empty()
+        && state
+            .is_revoked(&data.claims.jti, unix_now())
+            .await
+            .unwrap_or(true)
+    {
         return false;
     }
     if data.claims.provider != state.config.auth_provider {
@@ -812,7 +818,8 @@ async fn dingtalk_exchange_inner(
             .iter_mut()
             .find(|user| {
                 (clean_union.is_some()
-                    && crate::dingtalk::clean_opt_str(user.dingtalk_union_id.clone()) == clean_union)
+                    && crate::dingtalk::clean_opt_str(user.dingtalk_union_id.clone())
+                        == clean_union)
                     || (clean_open.is_some()
                         && crate::dingtalk::clean_opt_str(user.dingtalk_open_id.clone())
                             == clean_open)
@@ -943,7 +950,10 @@ async fn get_state(
         return Ok((
             StatusCode::NOT_MODIFIED,
             [
-                (axum::http::header::CACHE_CONTROL, "private, no-cache".to_string()),
+                (
+                    axum::http::header::CACHE_CONTROL,
+                    "private, no-cache".to_string(),
+                ),
                 (axum::http::header::ETAG, fast_etag),
             ],
         )
@@ -998,7 +1008,10 @@ async fn get_state(
     });
     Ok((
         [
-            (axum::http::header::CACHE_CONTROL, "private, no-cache".to_string()),
+            (
+                axum::http::header::CACHE_CONTROL,
+                "private, no-cache".to_string(),
+            ),
             (axum::http::header::ETAG, etag),
         ],
         Json(payload),
@@ -1285,7 +1298,13 @@ async fn submit_requirement(
     Json(input): Json<SubmitBody>,
 ) -> Result<Json<Value>, ApiError> {
     let requirement = mutate(&state, |snapshot| {
-        domain::submit_requirement(snapshot, &actor, &id, input.summary.as_deref(), input.prototype)
+        domain::submit_requirement(
+            snapshot,
+            &actor,
+            &id,
+            input.summary.as_deref(),
+            input.prototype,
+        )
     })
     .await?;
     Ok(Json(json!({ "requirement": requirement })))
@@ -1440,6 +1459,45 @@ async fn dev_claim(
     Ok(Json(json!({ "requirement": requirement })))
 }
 
+async fn dev_workspace(
+    State(state): State<AppState>,
+    AuthUser(actor): AuthUser,
+    Path(id): Path<String>,
+    Json(input): Json<domain::DevWorkspaceInput>,
+) -> Result<Json<Value>, ApiError> {
+    let requirement = mutate(&state, |snapshot| {
+        domain::dev_workspace(snapshot, &actor, &id, input)
+    })
+    .await?;
+    Ok(Json(json!({ "requirement": requirement })))
+}
+
+async fn dev_self_tests(
+    State(state): State<AppState>,
+    AuthUser(actor): AuthUser,
+    Path(id): Path<String>,
+    Json(input): Json<domain::DevSelfTestsInput>,
+) -> Result<Json<Value>, ApiError> {
+    let requirement = mutate(&state, |snapshot| {
+        domain::dev_self_tests(snapshot, &actor, &id, input)
+    })
+    .await?;
+    Ok(Json(json!({ "requirement": requirement })))
+}
+
+async fn dev_blocker(
+    State(state): State<AppState>,
+    AuthUser(actor): AuthUser,
+    Path(id): Path<String>,
+    Json(input): Json<domain::DevBlockerInput>,
+) -> Result<Json<Value>, ApiError> {
+    let requirement = mutate(&state, |snapshot| {
+        domain::dev_blocker(snapshot, &actor, &id, input)
+    })
+    .await?;
+    Ok(Json(json!({ "requirement": requirement })))
+}
+
 async fn dev_start(
     State(state): State<AppState>,
     AuthUser(actor): AuthUser,
@@ -1567,8 +1625,7 @@ async fn retry_gitlab(
         .cloned()
         .ok_or_else(|| ApiError::not_found("需求不存在"))?;
     let is_assignee = requirement.dev_tasks.iter().any(|t| {
-        t.platform_id == input.platform_id
-            && t.assignee_id.as_deref() == Some(actor.id.as_str())
+        t.platform_id == input.platform_id && t.assignee_id.as_deref() == Some(actor.id.as_str())
     });
     if !actor.can_plan() && requirement.owner_id != actor.id && !is_assignee {
         return Err(ApiError::forbidden("没有权限重试该需求的 GitLab 集成"));
@@ -1689,7 +1746,10 @@ async fn dev_finish(
     Json(input): Json<domain::DevFinishInput>,
 ) -> Result<Json<Value>, ApiError> {
     let platform_id = input.platform_id.clone();
-    let note = input.note.clone();
+    let note = input
+        .handoff_summary
+        .clone()
+        .unwrap_or_else(|| input.note.clone());
     let mock_integration = !gitlab::configured(&state.config);
     let (mut requirement, platform_opt) = mutate(&state, |snapshot| {
         let req = domain::dev_finish(snapshot, &actor, &id, input, mock_integration)?;
@@ -2362,9 +2422,9 @@ impl SseConnectionGuard {
         user_id: &str,
         map: &std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>,
     ) -> Result<Self, ApiError> {
-        let mut guard = map
-            .lock()
-            .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "SSE 连接计数锁不可用"))?;
+        let mut guard = map.lock().map_err(|_| {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "SSE 连接计数锁不可用")
+        })?;
         let total: usize = guard.values().sum();
         let current = guard.get(user_id).copied().unwrap_or(0);
         if total >= SSE_MAX_GLOBAL || current >= SSE_MAX_PER_USER {
@@ -2472,7 +2532,16 @@ async fn events_stream(
             revalidate,
             initial_backlog,
         ),
-        |(state_clone, actor, token_meta, guard, mut cursor, mut rx, mut revalidate, mut check_backlog)| async move {
+        |(
+            state_clone,
+            actor,
+            token_meta,
+            guard,
+            mut cursor,
+            mut rx,
+            mut revalidate,
+            mut check_backlog,
+        )| async move {
             loop {
                 if check_backlog {
                     check_backlog = false;
@@ -2603,6 +2672,9 @@ pub fn router(state: AppState) -> Router {
         .route("/requirements/{id}/artifacts", post(add_artifact))
         .route("/artifacts/{id}", get(get_artifact).delete(delete_artifact))
         .route("/requirements/{id}/dev-claim", post(dev_claim))
+        .route("/requirements/{id}/dev-workspace", post(dev_workspace))
+        .route("/requirements/{id}/dev-self-tests", post(dev_self_tests))
+        .route("/requirements/{id}/dev-blocker", post(dev_blocker))
         .route("/requirements/{id}/dev-start", post(dev_start))
         .route("/requirements/{id}/dev-finish", post(dev_finish))
         .route("/requirements/{id}/dev-reopen", post(dev_reopen))

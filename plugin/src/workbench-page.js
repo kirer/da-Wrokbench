@@ -264,7 +264,24 @@
           return
         }
         showToast(`已加入 ${requirement.code}，${label}会话已打开`, false)
+        setDevWorkspacePrompt({ platformId: target.platformId })
       }, [ctx, state, workbench, showToast])
+
+      const openDevWorkspace = useCallback(async (requirement, platformId) => {
+        try {
+          const result = await api('dev-workspace?' + new URLSearchParams({ requirementId: requirement.id, platformId }))
+          const workspacePath = result.workspace?.localPath
+          if (typeof workspacePath !== 'string' || workspacePath === '') {
+            showToast('容器里的仓库在 DSH 容器内；请在开发会话中使用 workbench_dev_setup 和 workbench_dev_status。', true)
+            return
+          }
+          await ctx.uiWorkspace?.openWorkspace?.(workspacePath)
+        } catch (reason) {
+          showToast(reason instanceof Error ? reason.message : String(reason), true)
+        }
+      }, [api, ctx, showToast])
+
+      const [devWorkspacePrompt, setDevWorkspacePrompt] = useState(null)
 
       const openRequirement = useCallback(async (requirementId) => {
         if (state === null) return
@@ -658,6 +675,9 @@
             onOpenPrototype: openPrototypeCanvas,
             onOpenDesignCanvas: openDesignCanvas,
             onJoinRequirement: joinRequirement,
+            onOpenDevWorkspace: openDevWorkspace,
+            devWorkspacePrompt,
+            onDevWorkspacePromptDone: () => setDevWorkspacePrompt(null),
             onResetDesign: resetDesign,
             onReload: workbench.reload,
             prototypeVersionFocus,

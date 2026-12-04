@@ -18,6 +18,7 @@ import {
 } from '../plugin/lib/format.js'
 import { REQUIREMENT_STATUSES, DESIGN_STATUSES, DEV_TASK_STATUSES } from '../plugin/lib/enums.js'
 import { loadLocal, localUser } from '../plugin/lib/local.js'
+import { validWorkspacePath } from '../plugin/lib/dev.js'
 import { syncWorkspaceFiles, mirrorPrototypesForUser } from '../plugin/lib/ops.js'
 import {
   noteActiveWorkbenchUser,
@@ -39,6 +40,28 @@ import {
 } from '../plugin/lib/http.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+test('开发工作区：validWorkspacePath 只接受需求目录内的安全相对路径', () => {
+  for (const value of [
+    'repo', 'repos/trade-server', 'repos/trade-server/api/v2', '  repos/trade-server  ',
+    'repos\\trade-server', '服务/交易仓库',
+  ]) {
+    assert.equal(validWorkspacePath(value), true, `应接受 ${JSON.stringify(value)}`)
+  }
+
+  for (const value of [
+    '', '   ', '.', './repo', 'repo/', 'repos//trade-server',
+    '/tmp/repo', '\\tmp\\repo', 'C:/repo', 'c:\\repo', 'C:repo',
+    '..', '../repo', 'repos/../repo', 'repos/..', 'repos/./trade-server',
+    '.git', '.git/hooks', 'repos/.git', '.env', 'repos/.env', '.ssh/id_rsa',
+    '.gitignore', 'repos/.env.example',
+    'repos/.git-credentials', 'deploy.pem', 'repos/private.key',
+    'a/b/c/d/e', 'repos/trade\nserver', 'repos/trade\u0000server',
+    'repos/trade\u001bserver', 'repos/trade\u007fserver',
+  ]) {
+    assert.equal(validWorkspacePath(value), false, `应拒绝 ${JSON.stringify(value)}`)
+  }
+})
 
 test('actionLabel：新增终态动作有中文文案', () => {
   assert.equal(actionLabel('complete'), '完成验收')

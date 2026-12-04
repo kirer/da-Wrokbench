@@ -1254,10 +1254,7 @@ fn resolve_estimate(
     Ok(Some(days))
 }
 
-fn claim_recompute(
-    snap: &mut Snapshot,
-    requirement_index: usize,
-) {
+fn claim_recompute(snap: &mut Snapshot, requirement_index: usize) {
     let iteration_id = snap.requirements[requirement_index].iteration_id.clone();
     recompute_iteration_schedule(snap, &iteration_id);
 }
@@ -2061,9 +2058,8 @@ pub fn dev_start(
         .iter()
         .find(|task| task.platform_id == platform_id)
         .and_then(|task| task.assignee_id.clone());
-    let allowed = actor.can_plan()
-        || assignee.is_none()
-        || assignee.as_deref() == Some(actor.id.as_str());
+    let allowed =
+        actor.can_plan() || assignee.is_none() || assignee.as_deref() == Some(actor.id.as_str());
     if !allowed {
         return Err(ApiError::forbidden(format!(
             "{} 不是这个平台任务的负责人",
@@ -2126,6 +2122,269 @@ pub fn dev_start(
     Ok(requirement)
 }
 
+/// 开发工作区操作的共同鉴权：需求可见、非终态、平台已认领，且操作人是该端负责人或管理员。
+/// 开发入口仍沿用各自的权限校验，这里不改变已有认领/开工规则。
+pub fn dev_task_for(
+    snap: &mut Snapshot,
+    actor: &User,
+    requirement_ref: &str,
+    platform_id: &str,
+    action: &str,
+) -> Result<usize, ApiError> {
+    let index = req_index(snap, requirement_ref, actor)?;
+    check_claimable(&snap.requirements[index], action)?;
+    check_platform(&snap.requirements[index], platform_id)?;
+    if !snap
+        .platforms
+        .iter()
+        .any(|platform| platform.id == platform_id && platform.active)
+    {
+        return Err(ApiError::bad("平台不存在或已归档"));
+    }
+    snap.requirements[index].ensure_dev_tasks();
+    let assignee = snap.requirements[index]
+        .dev_tasks
+        .iter()
+        .find(|task| task.platform_id == platform_id)
+        .and_then(|task| task.assignee_id.clone());
+    if !actor.can_plan() && assignee.as_deref() != Some(actor.id.as_str()) {
+        return Err(ApiError::forbidden(format!(
+            "{} 不是这个平台任务的负责人",
+            actor.name
+        )));
+    }
+    Ok(index)
+}
+
+fn validate_workspace_path(raw: &str) -> Result<String, ApiError> {
+    let path = raw.trim();
+    if path.is_empty() || path.chars().count() > 240 {
+        return Err(ApiError::bad("仓库路径不能为空且不能超过 240 个字符"));
+    }
+    if path.starts_with('/') || path.contains('\\') {
+        return Err(ApiError::bad(
+            "仓库路径必须是相对于需求目录的 POSIX 相对路径",
+        ));
+    }
+    if path.chars().any(char::is_control) {
+        return Err(ApiError::bad("仓库路径不能包含控制字符"));
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    if segments.len() > 4 {
+        return Err(ApiError::bad("仓库路径最多包含 4 级目录"));
+    }
+    for segment in segments {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(ApiError::bad("仓库路径不能包含空目录、. 或 .."));
+        }
+        if segment.starts_with('.') {
+            return Err(ApiError::bad("仓库路径不能包含 .git、.local 等隐藏目录"));
+        }
+        // 拒绝 Windows 盘符/绝对路径形态，避免宿主把 C:/... 当作本机路径。
+        if segment.contains(':') {
+            return Err(ApiError::bad("仓库路径不能包含盘符或冒号"));
+        }
+    }
+    Ok(path.to_string())
+}
+
+fn validate_dev_branch(raw: &str) -> Result<String, ApiError> {
+    let branch = raw.trim();
+    if branch.is_empty() || branch.chars().count() > 255 {
+        return Err(ApiError::bad("分支名不能为空且不能超过 255 个字符"));
+    }
+    if branch.starts_with('-')
+        || branch.contains("..")
+        || branch.contains("//")
+        || branch.contains("@{")
+        || branch
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+        || branch.chars().any(|ch| "~^:?*[\\".contains(ch))
+    {
+        return Err(ApiError::bad("分支名包含不支持的字符或格式"));
+    }
+    if branch.ends_with('.')
+        || branch.ends_with('/')
+        || branch.to_ascii_lowercase().ends_with(".lock")
+        || branch == "@"
+    {
+        return Err(ApiError::bad("分支名格式不合法"));
+    }
+    Ok(branch.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevWorkspaceInput {
+    pub platform_id: String,
+    pub workspace_path: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevSelfTestInput {
+    pub command: String,
+    pub status: String,
+    #[serde(default)]
+    pub output: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevSelfTestsInput {
+    pub platform_id: String,
+    pub tests: Vec<DevSelfTestInput>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevBlockerInput {
+    pub platform_id: String,
+    pub reason: String,
+}
+
+pub fn dev_workspace(
+    snap: &mut Snapshot,
+    actor: &User,
+    reference: &str,
+    input: DevWorkspaceInput,
+) -> Result<Requirement, ApiError> {
+    let index = dev_task_for(snap, actor, reference, &input.platform_id, "更新开发工作区")?;
+    let workspace_path = validate_workspace_path(&input.workspace_path)?;
+    let branch = input
+        .branch
+        .as_deref()
+        .map(validate_dev_branch)
+        .transpose()?;
+    let at = crate::now_iso();
+    let task = snap.requirements[index]
+        .dev_task_mut(&input.platform_id)
+        .ok_or_else(|| ApiError::bad("开发任务不存在"))?;
+    task.workspace_path = Some(workspace_path.clone());
+    task.workspace_initialized_at = Some(at.clone());
+    if let Some(branch) = branch {
+        task.branch = Some(branch.clone());
+    }
+    snap.requirements[index].updated_at = at;
+    let requirement = snap.requirements[index].clone();
+    snap.push_event(
+        Some(&actor.id),
+        "requirement.dev_workspace_updated",
+        Some(&requirement.id),
+        Some(&requirement.iteration_id),
+        json!({
+            "platformId": input.platform_id,
+            "workspacePath": workspace_path,
+            "branch": requirement.dev_tasks.iter().find(|task| task.platform_id == input.platform_id).and_then(|task| task.branch.clone()),
+        }),
+    );
+    Ok(requirement)
+}
+
+fn validate_self_test(raw: &DevSelfTestInput, at: &str) -> Result<DevSelfTest, ApiError> {
+    let command = validate_short_text(&raw.command, "自测命令", 500)?;
+    if command.is_empty() {
+        return Err(ApiError::bad("自测命令不能为空"));
+    }
+    let output = validate_long_text(&raw.output, "自测输出", 4000)?;
+    let status = raw.status.trim().to_ascii_lowercase();
+    if !matches!(status.as_str(), "passed" | "failed" | "skipped") {
+        return Err(ApiError::bad("自测状态必须是 passed、failed 或 skipped"));
+    }
+    Ok(DevSelfTest {
+        id: format!("dev-test-{}", uuid::Uuid::new_v4()),
+        command,
+        status,
+        output,
+        at: at.to_string(),
+    })
+}
+
+fn validate_self_tests(tests: &[DevSelfTestInput], at: &str) -> Result<Vec<DevSelfTest>, ApiError> {
+    tests
+        .iter()
+        .map(|raw| validate_self_test(raw, at))
+        .collect()
+}
+
+/// 同命令覆盖为最新结果；先完成整批校验，再修改任务，避免半批写入。
+fn upsert_self_test_results(
+    recorded: &mut Vec<DevSelfTest>,
+    tests: &[DevSelfTestInput],
+    at: &str,
+) -> Result<(), ApiError> {
+    let validated = validate_self_tests(tests, at)?;
+    for test in validated {
+        recorded.retain(|existing| existing.command != test.command);
+        recorded.push(test);
+    }
+    Ok(())
+}
+
+pub fn dev_self_tests(
+    snap: &mut Snapshot,
+    actor: &User,
+    reference: &str,
+    input: DevSelfTestsInput,
+) -> Result<Requirement, ApiError> {
+    let index = dev_task_for(snap, actor, reference, &input.platform_id, "更新开发自测")?;
+    if input.tests.len() > 20 {
+        return Err(ApiError::bad("一次最多更新 20 条自测结果"));
+    }
+    let at = crate::now_iso();
+    let task = snap.requirements[index]
+        .dev_task_mut(&input.platform_id)
+        .ok_or_else(|| ApiError::bad("开发任务不存在"))?;
+    upsert_self_test_results(&mut task.self_tests, &input.tests, &at)?;
+    snap.requirements[index].updated_at = at;
+    let requirement = snap.requirements[index].clone();
+    snap.push_event(
+        Some(&actor.id),
+        "requirement.dev_self_tests",
+        Some(&requirement.id),
+        Some(&requirement.iteration_id),
+        json!({"platformId": input.platform_id, "updated": input.tests.len()}),
+    );
+    Ok(requirement)
+}
+
+pub fn dev_blocker(
+    snap: &mut Snapshot,
+    actor: &User,
+    reference: &str,
+    input: DevBlockerInput,
+) -> Result<Requirement, ApiError> {
+    let index = dev_task_for(snap, actor, reference, &input.platform_id, "更新开发阻塞")?;
+    let reason = validate_long_text(&input.reason, "阻塞原因", 1000)?;
+    let reason = if reason.is_empty() {
+        None
+    } else {
+        Some(reason)
+    };
+    let at = crate::now_iso();
+    snap.requirements[index]
+        .dev_task_mut(&input.platform_id)
+        .ok_or_else(|| ApiError::bad("开发任务不存在"))?
+        .blocked_reason = reason.clone();
+    snap.requirements[index].updated_at = at;
+    let requirement = snap.requirements[index].clone();
+    snap.push_event(
+        Some(&actor.id),
+        if reason.is_some() {
+            "requirement.dev_blocked"
+        } else {
+            "requirement.dev_unblocked"
+        },
+        Some(&requirement.id),
+        Some(&requirement.iteration_id),
+        json!({"platformId": input.platform_id, "reason": reason}),
+    );
+    Ok(requirement)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DevFinishInput {
@@ -2138,6 +2397,11 @@ pub struct DevFinishInput {
     /// 阻塞原因/超时说明，用于估时偏差复盘。
     #[serde(default)]
     pub blocked_reason: Option<String>,
+    /// 交给测试的摘要；未传时兼容旧的 note。
+    #[serde(default)]
+    pub handoff_summary: Option<String>,
+    #[serde(default)]
+    pub self_tests: Option<Vec<DevSelfTestInput>>,
 }
 
 pub fn dev_finish(
@@ -2167,56 +2431,114 @@ pub fn dev_finish(
             return Err(ApiError::bad("实际投入人天必须在 0 到 365 之间"));
         }
     }
-    let clean_blocked_reason = match input.blocked_reason.as_deref() {
+    // 兼容旧 blockedReason 字段的校验；完成交付时统一清空阻塞。
+    if let Some(raw) = input.blocked_reason.as_deref() {
+        validate_long_text(raw, "阻塞原因", 1000)?;
+    }
+    let handoff_summary = match input.handoff_summary.as_deref() {
         Some(raw) => {
-            let trimmed = validate_long_text(raw, "阻塞原因", 1000)?;
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
+            let summary = validate_long_text(raw, "交付摘要", 6000)?;
+            if summary.is_empty() {
+                return Err(ApiError::bad("交付摘要不能为空"));
             }
+            summary
         }
-        None => None,
+        None => {
+            let note = validate_long_text(&input.note, "开发说明", 2000)?;
+            if note.is_empty() {
+                return Err(ApiError::bad("完成交付前必须填写交付摘要或开发说明"));
+            }
+            note
+        }
     };
+    if let Some(tests) = &input.self_tests {
+        if tests.len() > 20 {
+            return Err(ApiError::bad("一次最多更新 20 条自测结果"));
+        }
+    }
     let at = crate::now_iso();
+    let task = snap.requirements[index]
+        .dev_task_mut(&input.platform_id)
+        .ok_or_else(|| ApiError::bad("开发任务不存在"))?;
+    if task.status != DEV_IN_PROGRESS {
+        return Err(ApiError::conflict("这个平台任务还没有开始开发"));
+    }
+    let workspace_path = task
+        .workspace_path
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+        .ok_or_else(|| ApiError::bad("完成交付前必须先配置开发工作区仓库路径"))?;
+    let workspace_path = validate_workspace_path(workspace_path)?;
+    let mut self_tests = task.self_tests.clone();
+    if let Some(tests) = &input.self_tests {
+        upsert_self_test_results(&mut self_tests, tests, &at)?;
+    }
+    if self_tests.is_empty() {
+        return Err(ApiError::bad("完成交付前至少记录一条开发自测结果"));
+    }
+    let note = validate_long_text(&input.note, "开发说明", 2000)?;
+    let passed = self_tests
+        .iter()
+        .filter(|test| test.status == "passed")
+        .count();
+    let failed = self_tests
+        .iter()
+        .filter(|test| test.status == "failed")
+        .count();
+    let skipped = self_tests
+        .iter()
+        .filter(|test| test.status == "skipped")
+        .count();
+    let handoff_body = format!(
+        "{}「{}」{} 开发交付：\n{}\n自测结果：通过 {passed}，失败 {failed}，跳过 {skipped}。",
+        snap.requirements[index].code,
+        snap.requirements[index].title,
+        input.platform_id,
+        handoff_summary
+    );
     let code = snap.requirements[index].code.clone();
     let platform_id = input.platform_id.clone();
     let task_count = snap.requirements[index].dev_tasks.len();
-    if let Some(task) = snap.requirements[index].dev_task_mut(&input.platform_id) {
-        if task.status != DEV_IN_PROGRESS {
-            return Err(ApiError::conflict("这个平台任务还没有开始开发"));
-        }
-        task.status = DEV_DONE.to_string();
-        task.finished_at = Some(at.clone());
-        task.note = validate_long_text(&input.note, "开发说明", 2000)?;
-        // 实际耗时：优先用手填值，否则按开始到完成的时间差折算（保留 1 位小数）。
-        let derived_days = task.started_at.as_deref().and_then(|started| {
-            let began = chrono::DateTime::parse_from_rfc3339(started).ok()?;
-            let ended = chrono::DateTime::parse_from_rfc3339(at.as_str()).ok()?;
-            let secs = (ended - began).num_seconds().max(0) as f64;
-            Some(((secs / 86400.0) * 10.0).round() / 10.0)
-        });
-        task.actual_days = input.actual_days.or(derived_days);
-        if let Some(reason) = clean_blocked_reason {
-            task.blocked_reason = Some(reason);
-        }
-        // 保留 dev_start 按 GITLAB_BRANCH_TEMPLATE 写入的自定义分支；仅在为空时兜底。
-        if task.branch.is_none() {
-            task.branch = Some(format!("feature/{}-{}", code.to_lowercase(), platform_id));
-        }
-        if mock_integration {
-            // 没有配置 GitLab 时才生成演示 MR/流水线；配置后必须等真实调用结果，
-            // 否则一次失败的集成会留下“已成功”的假象。
-            task.mr_url = Some(format!(
-                "https://gitlab.example.com/member/workbench/-/merge_requests/{}",
-                300 + task_count
-            ));
-            task.pipeline_status = Some("success".to_string());
-            task.pipeline_url = Some(format!(
-                "https://gitlab.example.com/member/workbench/-/pipelines/{}",
-                9000 + task_count
-            ));
-        }
+    let task = snap.requirements[index]
+        .dev_task_mut(&input.platform_id)
+        .expect("checked dev task");
+    // 工作区只保留经过校验的相对路径，绝不持久化宿主绝对路径。
+    task.workspace_path = Some(workspace_path);
+    task.self_tests = self_tests;
+    task.status = DEV_DONE.to_string();
+    task.finished_at = Some(at.clone());
+    task.note = if input.handoff_summary.is_some() {
+        handoff_summary.clone()
+    } else {
+        note
+    };
+    task.handoff_summary = handoff_summary;
+    task.handoff_at = Some(at.clone());
+    task.blocked_reason = None;
+    // 实际耗时：优先用手填值，否则按开始到完成的时间差折算（保留 1 位小数）。
+    let derived_days = task.started_at.as_deref().and_then(|started| {
+        let began = chrono::DateTime::parse_from_rfc3339(started).ok()?;
+        let ended = chrono::DateTime::parse_from_rfc3339(at.as_str()).ok()?;
+        let secs = (ended - began).num_seconds().max(0) as f64;
+        Some(((secs / 86400.0) * 10.0).round() / 10.0)
+    });
+    task.actual_days = input.actual_days.or(derived_days);
+    // 保留 dev_start 按 GITLAB_BRANCH_TEMPLATE 写入的自定义分支；仅在为空时兜底。
+    if task.branch.is_none() {
+        task.branch = Some(format!("feature/{}-{}", code.to_lowercase(), platform_id));
+    }
+    if mock_integration {
+        // 没有配置 GitLab 时才生成演示 MR/流水线；配置后必须等真实调用结果，
+        // 否则一次失败的集成会留下“已成功”的假象。
+        task.mr_url = Some(format!(
+            "https://gitlab.example.com/member/workbench/-/merge_requests/{}",
+            300 + task_count
+        ));
+        task.pipeline_status = Some("success".to_string());
+        task.pipeline_url = Some(format!(
+            "https://gitlab.example.com/member/workbench/-/pipelines/{}",
+            9000 + task_count
+        ));
     }
     // 已经进入测试/测试通过时，完成剩余开发不回退需求状态。
     if snap.requirements[index].all_dev_done()
@@ -2230,16 +2552,23 @@ pub fn dev_finish(
     snap.requirements[index].updated_at = at;
     let requirement = snap.requirements[index].clone();
     if requirement.status == STATUS_DEV_DONE {
-        for qa in qa_ids(snap) {
+        let recipients: Vec<String> = requirement
+            .tester_id
+            .clone()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let recipients = if recipients.is_empty() {
+            qa_ids(snap)
+        } else {
+            recipients
+        };
+        for qa in recipients {
             snap.notify(
                 &qa,
                 "test_requested",
                 Some(&requirement.id),
                 &format!("{} 待测试", requirement.code),
-                &format!(
-                    "{}「{}」所有平台开发完成，请开始测试。",
-                    requirement.code, requirement.title
-                ),
+                &handoff_body,
             );
         }
         snap.notify(
@@ -2467,7 +2796,9 @@ pub fn update_work_plan(
         return Err(ApiError::forbidden("只有认领人或负责人可以调整这条工期"));
     }
     if input.estimate_days.is_none() && input.end_date.is_none() && !input.clear_estimate {
-        return Err(ApiError::bad("请填写预计工期或结束日期；清空请传 clearEstimate"));
+        return Err(ApiError::bad(
+            "请填写预计工期或结束日期；清空请传 clearEstimate",
+        ));
     }
     let estimate = resolve_estimate(
         snap,
@@ -2614,7 +2945,9 @@ fn finish_test(
             return Err(ApiError::conflict("当前没有进行中的测试轮次"));
         }
         if !actor.can_plan() && !is_tester && run.by != actor.id {
-            return Err(ApiError::forbidden("只有认领该需求测试或发起本轮测试的成员可以提交测试结论"));
+            return Err(ApiError::forbidden(
+                "只有认领该需求测试或发起本轮测试的成员可以提交测试结论",
+            ));
         }
         run.status = if passed { "passed" } else { "failed" }.to_string();
         run.finished_at = Some(at.clone());
@@ -4580,6 +4913,11 @@ mod tests {
             planned_end_date: None,
             actual_days: None,
             blocked_reason: None,
+            workspace_path: None,
+            workspace_initialized_at: None,
+            self_tests: Vec::new(),
+            handoff_summary: String::new(),
+            handoff_at: None,
         }];
         let lead = user("u-lead", &["lead"]);
         let out = set_scope(
@@ -4704,7 +5042,9 @@ mod tests {
 
         delete_artifact(&mut snap, &owner, &art.id).unwrap();
         crate::db::save_snapshot(&conn, &mut snap).unwrap();
-        assert!(crate::db::artifact_content(&conn, &art.id).unwrap().is_none());
+        assert!(crate::db::artifact_content(&conn, &art.id)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -4785,7 +5125,8 @@ mod tests {
         let lead = user("u-lead", &["lead"]);
         snap.users = vec![owner.clone(), designer.clone(), lead.clone()];
         // 非负责人连“存在”都不能知道：统一 404，而不是 403。
-        let error = claim_design(&mut snap, &designer, "S1-001", &WorkPlanInput::default()).expect_err("draft must be hidden");
+        let error = claim_design(&mut snap, &designer, "S1-001", &WorkPlanInput::default())
+            .expect_err("draft must be hidden");
         assert_eq!(error.status, axum::http::StatusCode::NOT_FOUND);
         // 提交之后（不再是草稿）同一个设计就能认领了：挡住它的确实是可见性，不是角色。
         snap.requirements[0].status = STATUS_PUBLISHED.into();
@@ -5077,10 +5418,7 @@ mod tests {
             snap.pending_artifact_writes.is_empty(),
             "artifact bodies must not linger"
         );
-        assert!(snap
-            .pending_artifact_deletes
-            .iter()
-            .any(|id| id == "art-1"));
+        assert!(snap.pending_artifact_deletes.iter().any(|id| id == "art-1"));
         assert!(requirement.sessions[0].archived);
         assert!(requirement.primary_session_id.is_none());
         assert!(snap
@@ -5302,7 +5640,10 @@ mod tests {
         let claimed = claim_test(&mut snap, &qa, "S1-001", &plan).expect("测试不必等开发");
         assert_eq!(claimed.tester_id.as_deref(), Some("u-qa"));
         assert_eq!(claimed.test_estimate_days, Some(2.0));
-        assert_eq!(claimed.test_planned_start_date.as_deref(), Some("2026-01-05"));
+        assert_eq!(
+            claimed.test_planned_start_date.as_deref(),
+            Some("2026-01-05")
+        );
         assert_eq!(claimed.test_planned_end_date.as_deref(), Some("2026-01-06"));
     }
 
@@ -5323,7 +5664,10 @@ mod tests {
         .expect("按结束日期认领设计");
         // 01-05 起算、到 01-08 结束 = 4 个日历日。
         assert_eq!(claimed.design_estimate_days, Some(4.0));
-        assert_eq!(claimed.design_planned_end_date.as_deref(), Some("2026-01-08"));
+        assert_eq!(
+            claimed.design_planned_end_date.as_deref(),
+            Some("2026-01-08")
+        );
 
         // 清空工期 → 待定：不参与排期，但认领还在。
         let cleared = update_work_plan(
@@ -5345,19 +5689,21 @@ mod tests {
     #[test]
     fn same_person_serializes_across_requirements_and_people_run_in_parallel() {
         let mut snap = claimable_snapshot();
-        snap.requirements.push(serde_json::from_value(json!({
-            "id": "req-1",
-            "code": "S1-002",
-            "title": "需求 1",
-            "iterationId": "it-1",
-            "status": STATUS_PUBLISHED,
-            "designStatus": "not_needed",
-            "inScope": true,
-            "ownerId": "u-1",
-            "createdAt": "2026-01-01T00:00:00Z",
-            "updatedAt": "2026-01-01T00:00:00Z"
-        }))
-        .unwrap());
+        snap.requirements.push(
+            serde_json::from_value(json!({
+                "id": "req-1",
+                "code": "S1-002",
+                "title": "需求 1",
+                "iterationId": "it-1",
+                "status": STATUS_PUBLISHED,
+                "designStatus": "not_needed",
+                "inScope": true,
+                "ownerId": "u-1",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z"
+            }))
+            .unwrap(),
+        );
         snap.requirements[0].status = STATUS_PUBLISHED.into();
         let dev = user("u-dev-a", &["dev"]);
         let plan = WorkPlanInput {
@@ -5511,47 +5857,271 @@ mod tests {
     }
 
     #[test]
+    fn dev_workspace_requires_claim_and_safe_relative_path_and_ref() {
+        let mut snap = snapshot_with(STATUS_IN_PROGRESS, &["S1-001"]);
+        snap.platforms.push(platform("web", "Web"));
+        snap.requirements[0].platform_ids = vec!["web".to_string()];
+        snap.requirements[0].dev_tasks = vec![serde_json::from_value(json!({
+            "id": "dt-1",
+            "platformId": "web",
+            "assigneeId": "u-dev",
+            "status": DEV_IN_PROGRESS,
+            "branch": "existing/branch",
+        }))
+        .unwrap()];
+        let dev = user("u-dev", &["dev"]);
+        let other = user("u-other", &["dev"]);
+        let input = |path: &str| DevWorkspaceInput {
+            platform_id: "web".to_string(),
+            workspace_path: path.to_string(),
+            branch: None,
+        };
+
+        assert_eq!(
+            dev_workspace(&mut snap, &other, "S1-001", input("repos/trade-server"))
+                .unwrap_err()
+                .status,
+            axum::http::StatusCode::FORBIDDEN
+        );
+        for bad in [
+            "",
+            "/tmp/repo",
+            "C:/repo",
+            "../repo",
+            "repos/../repo",
+            "repos//repo",
+            "repos/./repo",
+            "repos\\repo",
+            ".git/repo",
+            ".local/repo",
+            ".env",
+            "repos/.git",
+            "a/b/c/d/e",
+            "repos/\u{1}repo",
+        ] {
+            assert!(
+                dev_workspace(&mut snap, &dev, "S1-001", input(bad)).is_err(),
+                "{bad:?}"
+            );
+        }
+        let updated = dev_workspace(&mut snap, &dev, "S1-001", input("repos/trade-server"))
+            .expect("safe relative path");
+        let task = updated
+            .dev_tasks
+            .iter()
+            .find(|task| task.platform_id == "web")
+            .unwrap();
+        assert_eq!(task.workspace_path.as_deref(), Some("repos/trade-server"));
+        assert!(task.workspace_initialized_at.is_some());
+        assert_eq!(task.branch.as_deref(), Some("existing/branch"));
+
+        for bad in [
+            "-branch",
+            "feature..x",
+            "feature x",
+            "feature~x",
+            "feature^x",
+            "feature:x",
+            "feature?x",
+            "feature*x",
+            "feature[x",
+            "feature\\x",
+            "feature@{x",
+            "feature.",
+            "feature.lock",
+            "feature//x",
+            "feature/",
+            "@",
+        ] {
+            let branch_input = DevWorkspaceInput {
+                platform_id: "web".to_string(),
+                workspace_path: "repos/trade-server".to_string(),
+                branch: Some(bad.to_string()),
+            };
+            assert!(
+                dev_workspace(&mut snap, &dev, "S1-001", branch_input).is_err(),
+                "{bad:?}"
+            );
+        }
+        let updated = dev_workspace(
+            &mut snap,
+            &dev,
+            "S1-001",
+            DevWorkspaceInput {
+                platform_id: "web".to_string(),
+                workspace_path: "repos/trade-server".to_string(),
+                branch: Some("feature/safe-branch".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            updated
+                .dev_tasks
+                .iter()
+                .find(|task| task.platform_id == "web")
+                .unwrap()
+                .branch
+                .as_deref(),
+            Some("feature/safe-branch")
+        );
+        assert!(snap
+            .pending_events
+            .iter()
+            .any(|event| event.kind == "requirement.dev_workspace_updated"));
+    }
+
+    #[test]
+    fn dev_self_tests_upsert_by_command_and_validate_batch_and_output_atomically() {
+        let mut snap = snapshot_with(STATUS_IN_PROGRESS, &["S1-001"]);
+        snap.platforms.push(platform("web", "Web"));
+        snap.requirements[0].platform_ids = vec!["web".to_string()];
+        snap.requirements[0].dev_tasks = vec![serde_json::from_value(json!({
+            "id": "dt-1",
+            "platformId": "web",
+            "assigneeId": "u-dev",
+            "status": DEV_IN_PROGRESS,
+        }))
+        .unwrap()];
+        let dev = user("u-dev", &["dev"]);
+        let test = |command: &str, status: &str, output: &str| DevSelfTestInput {
+            command: command.to_string(),
+            status: status.to_string(),
+            output: output.to_string(),
+        };
+        let body = |tests: Vec<DevSelfTestInput>| DevSelfTestsInput {
+            platform_id: "web".to_string(),
+            tests,
+        };
+        let out = dev_self_tests(
+            &mut snap,
+            &dev,
+            "S1-001",
+            body(vec![test("cargo test", "failed", "first")]),
+        )
+        .unwrap();
+        let first_id = out.dev_tasks[0].self_tests[0].id.clone();
+        let out = dev_self_tests(
+            &mut snap,
+            &dev,
+            "S1-001",
+            body(vec![
+                test("cargo test", "passed", "latest"),
+                test("cargo clippy", "skipped", ""),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(out.dev_tasks[0].self_tests.len(), 2);
+        let cargo_test = out.dev_tasks[0]
+            .self_tests
+            .iter()
+            .find(|test| test.command == "cargo test")
+            .unwrap();
+        assert_eq!(cargo_test.status, "passed");
+        assert_eq!(cargo_test.output, "latest");
+        assert_ne!(cargo_test.id, first_id);
+        assert!(!cargo_test.at.is_empty());
+
+        let bad_batch = body(vec![test("cargo test", "failed", "must not persist"); 21]);
+        assert!(dev_self_tests(&mut snap, &dev, "S1-001", bad_batch).is_err());
+        for bad in [
+            test("", "passed", ""),
+            test("x", "running", ""),
+            test("x", "passed", &"x".repeat(4001)),
+        ] {
+            let err = dev_self_tests(
+                &mut snap,
+                &dev,
+                "S1-001",
+                body(vec![test("cargo test", "failed", "must not persist"), bad]),
+            );
+            assert!(err.is_err());
+        }
+        assert_eq!(
+            snap.requirements[0].dev_tasks[0]
+                .self_tests
+                .iter()
+                .find(|test| test.command == "cargo test")
+                .unwrap()
+                .status,
+            "passed"
+        );
+        assert!(snap
+            .pending_events
+            .iter()
+            .any(|event| event.kind == "requirement.dev_self_tests"));
+    }
+
+    #[test]
+    fn dev_blocker_trims_sets_clears_and_records_events() {
+        let mut snap = snapshot_with(STATUS_IN_PROGRESS, &["S1-001"]);
+        snap.platforms.push(platform("web", "Web"));
+        snap.requirements[0].platform_ids = vec!["web".to_string()];
+        snap.requirements[0].dev_tasks = vec![serde_json::from_value(json!({
+            "id": "dt-1",
+            "platformId": "web",
+            "assigneeId": "u-dev",
+            "status": DEV_IN_PROGRESS,
+        }))
+        .unwrap()];
+        let dev = user("u-dev", &["dev"]);
+        let body = |reason: &str| DevBlockerInput {
+            platform_id: "web".to_string(),
+            reason: reason.to_string(),
+        };
+        assert!(dev_blocker(&mut snap, &dev, "S1-001", body(&"x".repeat(1001))).is_err());
+        let blocked = dev_blocker(&mut snap, &dev, "S1-001", body("  等待接口  ")).unwrap();
+        assert_eq!(
+            blocked.dev_tasks[0].blocked_reason.as_deref(),
+            Some("等待接口")
+        );
+        let cleared = dev_blocker(&mut snap, &dev, "S1-001", body("  ")).unwrap();
+        assert_eq!(cleared.dev_tasks[0].blocked_reason, None);
+        assert!(snap
+            .pending_events
+            .iter()
+            .any(|event| event.kind == "requirement.dev_blocked"));
+        assert!(snap
+            .pending_events
+            .iter()
+            .any(|event| event.kind == "requirement.dev_unblocked"));
+    }
+
+    #[test]
     fn publish_gate_rejects_incomplete_gate_atomically() {
         let mut snap = snapshot_with(STATUS_TEST_PASSED, &["S1-001"]);
         let lead = user("u-lead", &["lead"]);
         snap.requirements[0].document.acceptance_criteria = String::new();
         assert!(freeze(&mut snap, &lead, "S1-001", true).is_err());
-        assert!(
-            release(
-                &mut snap,
-                &lead,
-                "S1-001",
-                ReleaseInput {
-                    version: "1.0.0".to_string(),
-                },
-                true
-            )
-            .is_err()
-        );
+        assert!(release(
+            &mut snap,
+            &lead,
+            "S1-001",
+            ReleaseInput {
+                version: "1.0.0".to_string(),
+            },
+            true
+        )
+        .is_err());
 
         snap.requirements[0].document.acceptance_criteria = "AC 1".to_string();
         snap.requirements[0].design_status = DESIGN_DELIVERED.to_string();
         assert!(freeze(&mut snap, &lead, "S1-001", true).is_ok());
-        assert!(
-            release(
-                &mut snap,
-                &lead,
-                "S1-001",
-                ReleaseInput {
-                    version: "1.0.0".to_string(),
-                },
-                true
-            )
-            .is_ok()
-        );
+        assert!(release(
+            &mut snap,
+            &lead,
+            "S1-001",
+            ReleaseInput {
+                version: "1.0.0".to_string(),
+            },
+            true
+        )
+        .is_ok());
     }
 
-    #[test]
-    fn dev_finish_validates_days_reason_and_preserves_custom_branch() {
+    fn dev_finish_fixture() -> (Snapshot, User) {
         let mut snap = snapshot_with(STATUS_IN_PROGRESS, &["S1-001"]);
         snap.requirements[0].platform_ids = vec!["web".to_string()];
-        let mut dev = user("u-dev", &["dev"]);
-        dev.platforms = vec!["web".to_string()];
+        let dev = user("u-dev", &["dev"]);
         snap.requirements[0].dev_tasks = vec![serde_json::from_value(json!({
             "id": "dt-1",
             "platformId": "web",
@@ -5560,68 +6130,180 @@ mod tests {
             "branch": "custom/branch",
         }))
         .unwrap()];
+        (snap, dev)
+    }
 
-        assert!(
-            dev_finish(
-                &mut snap,
-                &dev,
-                "S1-001",
-                DevFinishInput {
-                    platform_id: "web".to_string(),
-                    note: String::new(),
-                    actual_days: Some(0.0),
-                    blocked_reason: None,
-                },
-                true,
-            )
-            .is_err()
-        );
-        assert!(
-            dev_finish(
-                &mut snap,
-                &dev,
-                "S1-001",
-                DevFinishInput {
-                    platform_id: "web".to_string(),
-                    note: String::new(),
-                    actual_days: Some(400.0),
-                    blocked_reason: None,
-                },
-                true,
-            )
-            .is_err()
-        );
-        assert!(
-            dev_finish(
-                &mut snap,
-                &dev,
-                "S1-001",
-                DevFinishInput {
-                    platform_id: "web".to_string(),
-                    note: String::new(),
-                    actual_days: Some(2.0),
-                    blocked_reason: Some("x".repeat(1001)),
-                },
-                true,
-            )
-            .is_err()
-        );
+    fn finish_input(summary: Option<&str>) -> DevFinishInput {
+        DevFinishInput {
+            platform_id: "web".to_string(),
+            note: String::new(),
+            actual_days: None,
+            blocked_reason: None,
+            handoff_summary: summary.map(String::from),
+            self_tests: None,
+        }
+    }
+
+    fn add_test_to_task(snap: &mut Snapshot) {
+        snap.requirements[0]
+            .dev_task_mut("web")
+            .unwrap()
+            .self_tests
+            .push(DevSelfTest {
+                id: "test-1".to_string(),
+                command: "cargo test".to_string(),
+                status: "passed".to_string(),
+                output: "ok".to_string(),
+                at: "2026-01-01T00:00:00Z".to_string(),
+            });
+    }
+
+    #[test]
+    fn dev_finish_validates_days_reason_and_preserves_custom_branch() {
+        let (mut snap, dev) = dev_finish_fixture();
+        snap.requirements[0]
+            .dev_task_mut("web")
+            .unwrap()
+            .workspace_path = Some("repos/trade-server".to_string());
+        add_test_to_task(&mut snap);
+
+        let mut invalid_days = finish_input(Some("done"));
+        invalid_days.actual_days = Some(0.0);
+        assert!(dev_finish(&mut snap, &dev, "S1-001", invalid_days, true).is_err());
+        let mut invalid_days = finish_input(Some("done"));
+        invalid_days.actual_days = Some(400.0);
+        assert!(dev_finish(&mut snap, &dev, "S1-001", invalid_days, true).is_err());
+        let mut invalid_reason = finish_input(Some("done"));
+        invalid_reason.blocked_reason = Some("x".repeat(1001));
+        assert!(dev_finish(&mut snap, &dev, "S1-001", invalid_reason, true).is_err());
+        let overlong_summary = finish_input(Some(&"x".repeat(6001)[..]));
+        assert!(dev_finish(&mut snap, &dev, "S1-001", overlong_summary, true).is_err());
+        let mut invalid_tests = finish_input(Some("done"));
+        invalid_tests.self_tests = Some(vec![DevSelfTestInput {
+            command: "cargo test".to_string(),
+            status: "running".to_string(),
+            output: String::new(),
+        }]);
+        assert!(dev_finish(&mut snap, &dev, "S1-001", invalid_tests, true).is_err());
 
         let mut updated = dev_finish(
             &mut snap,
             &dev,
             "S1-001",
             DevFinishInput {
-                platform_id: "web".to_string(),
-                note: "done".to_string(),
+                note: "legacy note".to_string(),
                 actual_days: Some(2.0),
-                blocked_reason: None,
+                ..finish_input(None)
             },
             true,
         )
         .unwrap();
         let task = updated.dev_task_mut("web").unwrap();
         assert_eq!(task.branch.as_deref(), Some("custom/branch"));
+        assert_eq!(task.handoff_summary, "legacy note");
+    }
+
+    #[test]
+    fn dev_finish_handoff_gate_rejects_missing_workspace_tests_and_summary() {
+        let (mut snap, dev) = dev_finish_fixture();
+        let error =
+            dev_finish(&mut snap, &dev, "S1-001", finish_input(Some("done")), true).unwrap_err();
+        assert!(error.message.contains("工作区"));
+        assert_eq!(snap.requirements[0].dev_tasks[0].status, DEV_IN_PROGRESS);
+        assert!(snap.requirements[0].dev_tasks[0].handoff_at.is_none());
+
+        snap.requirements[0]
+            .dev_task_mut("web")
+            .unwrap()
+            .workspace_path = Some("repos/trade-server".to_string());
+        let error =
+            dev_finish(&mut snap, &dev, "S1-001", finish_input(Some("done")), true).unwrap_err();
+        assert!(error.message.contains("自测"));
+        let error =
+            dev_finish(&mut snap, &dev, "S1-001", finish_input(Some("  ")), true).unwrap_err();
+        assert!(error.message.contains("摘要"));
+        let error = dev_finish(&mut snap, &dev, "S1-001", finish_input(None), true).unwrap_err();
+        assert!(error.message.contains("摘要") || error.message.contains("说明"));
+        assert!(snap.requirements[0].dev_tasks[0].handoff_at.is_none());
+    }
+
+    #[test]
+    fn dev_finish_success_sets_handoff_clears_blocker_and_notifies_only_assigned_tester() {
+        let (mut snap, dev) = dev_finish_fixture();
+        snap.requirements[0].tester_id = Some("u-qa-assigned".to_string());
+        snap.users.push(user("u-qa-assigned", &["qa"]));
+        snap.users.push(user("u-qa-other", &["qa"]));
+        let task = snap.requirements[0].dev_task_mut("web").unwrap();
+        task.workspace_path = Some("repos/trade-server".to_string());
+        task.blocked_reason = Some("等待接口".to_string());
+        add_test_to_task(&mut snap);
+
+        let mut input = finish_input(Some("已完成接口与页面，自测通过"));
+        input.self_tests = Some(vec![
+            DevSelfTestInput {
+                command: "cargo test".to_string(),
+                status: "passed".to_string(),
+                output: "ok".to_string(),
+            },
+            DevSelfTestInput {
+                command: "npm run lint".to_string(),
+                status: "failed".to_string(),
+                output: "one warning".to_string(),
+            },
+            DevSelfTestInput {
+                command: "npm run e2e".to_string(),
+                status: "skipped".to_string(),
+                output: String::new(),
+            },
+        ]);
+        let out = dev_finish(&mut snap, &dev, "S1-001", input, true).unwrap();
+        let task = out
+            .dev_tasks
+            .iter()
+            .find(|task| task.platform_id == "web")
+            .unwrap();
+        assert!(task.handoff_at.is_some());
+        assert_eq!(task.handoff_summary, "已完成接口与页面，自测通过");
+        assert_eq!(task.note, task.handoff_summary);
+        assert_eq!(task.blocked_reason, None);
+        assert_eq!(task.self_tests.len(), 3);
+        let notice = snap
+            .pending_notifications
+            .iter()
+            .find(|notice| notice.kind == "test_requested")
+            .unwrap();
+        assert_eq!(notice.user_id, "u-qa-assigned");
+        assert!(notice.body.contains("已完成接口与页面，自测通过"));
+        assert!(notice.body.contains("通过 1，失败 1，跳过 1"));
+        assert!(!snap
+            .pending_notifications
+            .iter()
+            .any(|notice| notice.user_id == "u-qa-other"));
+
+        let mut unassigned = snapshot_with(STATUS_IN_PROGRESS, &["S1-001"]);
+        unassigned.requirements[0].platform_ids = vec!["web".to_string()];
+        unassigned.users.push(user("u-qa", &["qa"]));
+        unassigned.requirements[0].dev_tasks = vec![serde_json::from_value(json!({
+            "id": "dt-1",
+            "platformId": "web",
+            "assigneeId": "u-dev",
+            "status": DEV_IN_PROGRESS,
+            "workspacePath": "repos/trade-server",
+            "selfTests": [{"id": "t1", "command": "cargo test", "status": "passed", "output": "ok", "at": "2026-01-01T00:00:00Z"}],
+        }))
+        .unwrap()];
+        let _ = dev_finish(
+            &mut unassigned,
+            &dev,
+            "S1-001",
+            finish_input(Some("done")),
+            true,
+        )
+        .unwrap();
+        assert!(unassigned
+            .pending_notifications
+            .iter()
+            .any(|notice| notice.user_id == "u-qa" && notice.kind == "test_requested"));
     }
 
     #[test]
@@ -5651,18 +6333,16 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
-        assert!(
-            test_pass(
-                &mut snap,
-                &qa,
-                "S1-001",
-                TestResultInput {
-                    note: "ok".to_string(),
-                    bug_url: None,
-                }
-            )
-            .is_ok()
-        );
+        assert!(test_pass(
+            &mut snap,
+            &qa,
+            "S1-001",
+            TestResultInput {
+                note: "ok".to_string(),
+                bug_url: None,
+            }
+        )
+        .is_ok());
     }
 
     #[test]
@@ -5670,16 +6350,7 @@ mod tests {
         let mut snap = snapshot_with(STATUS_BACKLOG, &["S1-001"]);
         let mut dev = user("u-dev", &["dev"]);
         dev.platforms = vec!["web".to_string()];
-        assert!(
-            dev_claim(
-                &mut snap,
-                &dev,
-                "S1-001",
-                "web",
-                &WorkPlanInput::default()
-            )
-            .is_err()
-        );
+        assert!(dev_claim(&mut snap, &dev, "S1-001", "web", &WorkPlanInput::default()).is_err());
 
         let mut released_snap = snapshot_with(STATUS_RELEASED, &["S1-002"]);
         let lead = user("u-lead", &["lead"]);
@@ -5759,9 +6430,11 @@ mod tests {
             .filter(|r| matches!(r, Err(err) if err.status == axum::http::StatusCode::FORBIDDEN && err.message.contains("已指派给")))
             .count();
         assert_eq!(ok_count, 1, "only one concurrent claim may succeed");
-        assert_eq!(rejected_count, 3, "other concurrent claims must be rejected");
+        assert_eq!(
+            rejected_count, 3,
+            "other concurrent claims must be rejected"
+        );
         let final_snap = shared.lock().unwrap();
         assert_eq!(final_snap.requirements[0].dev_tasks.len(), 1);
     }
-
 }

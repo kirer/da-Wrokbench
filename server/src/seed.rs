@@ -254,6 +254,11 @@ fn dev_task(
         planned_end_date: None,
         actual_days: None,
         blocked_reason: None,
+        workspace_path: None,
+        workspace_initialized_at: None,
+        self_tests: Vec::new(),
+        handoff_summary: String::new(),
+        handoff_at: None,
         branch: if status == DEV_DONE {
             Some(format!("feature/{platform_id}-s11"))
         } else {

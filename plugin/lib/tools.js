@@ -5,6 +5,7 @@ import { serverAs } from './server.js'
 import { findMappedRecord } from './state.js'
 import { platformNames, platformName, experienceQuery, experienceHint, formatExperience, statusLabel, designStatusLabel, devTaskStatusLabel, actionLabel, userName, testRunLabel, iterationStatusLabel, requirementSummaryLine } from './format.js'
 import { actorIdFromExec, stateFor, requirementForExec, requirementFolder, ensureRequirementFolderFor, prepareDesignDelivery, submitRequirementNow, actionOnRequirement, iterationFromState } from './ops.js'
+import { cleanDevText, devWorkspaceForExec, recordDevSelfTests, setDevBlocker, setupDevWorkspace } from './dev.js'
 
 // ---------------------------------------------------------------------------
 // Tool helpers
@@ -354,8 +355,125 @@ export function registerTools(ctx, local) {
     ))
 
     sub.tools.register(defineTool(
+      'workbench_dev_setup',
+      '首次认领开发时绑定本地 Git 仓库：检查需求目录下的相对仓库路径是 Git 根目录，记录当前分支。仓库必须放在需求目录内；不要把宿主机绝对路径或 .git 凭据写进服务端。认领后、开始改代码前调用一次。',
+      {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          requirement: { type: 'string', description: '需求编号；省略则取当前会话绑定的需求' },
+          platformId: { type: 'string', description: '已认领的平台 id' },
+          workspacePath: { type: 'string', description: '相对需求目录的仓库路径，例如 repos/trade-server' },
+          branch: { type: 'string', description: '当前 Git 分支；省略时保留服务端已有分支' },
+        },
+        required: ['platformId', 'workspacePath'],
+      },
+      async (args, exec) => {
+        const actorId = actorIdFromExec(local, exec)
+        const { requirement } = await requirementForExec(local, actorId, args, exec)
+        const platformId = cleanDevText(args?.platformId, 200)
+        const workspacePath = cleanDevText(args?.workspacePath, 500).replace(/\\/g, '/')
+        const result = await setupDevWorkspace(local, actorId, requirement, platformId, workspacePath, args?.branch)
+        const task = result.requirement.devTasks.find(item => item.platformId === platformId)
+        return toolOutput(`开发工作区已就绪：${workspacePath}，分支 ${task?.branch || '待记录'}。本机绝对路径不会同步到团队服务端。`)
+      },
+    ))
+
+    sub.tools.register(defineTool(
+      'workbench_dev_status',
+      '查看当前开发任务的工作区和交付状态：本地 Git 分支、未提交文件、服务端记录的开发分支/MR/流水线、自测结果和阻塞原因。不会读取文件正文或修改仓库。',
+      {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          requirement: { type: 'string', description: '需求编号；省略则取当前会话绑定的需求' },
+          platformId: { type: 'string', description: '已认领的平台 id' },
+        },
+        required: ['platformId'],
+      },
+      async (args, exec) => {
+        const actorId = actorIdFromExec(local, exec)
+        const { requirement } = await requirementForExec(local, actorId, args, exec)
+        const { task, workspace } = await devWorkspaceForExec(local, actorId, requirement, cleanDevText(args?.platformId, 200))
+        const tests = task.selfTests ?? []
+        const passed = tests.filter(item => item.status === 'passed').length
+        const failed = tests.filter(item => item.status === 'failed').length
+        const changes = workspace.changes.length === 0 ? '无' : workspace.changes.slice(0, 30).map(item => `${item.status} ${item.path}`).join('；')
+        return toolOutput(
+          `${requirement.code} ${args?.platformId}：分支 ${workspace.branch || '（detached HEAD）'}，未提交 ${workspace.changedFiles} 个文件。\n`
+          + `变更：${changes}${workspace.changedFiles > 30 ? '…' : ''}\n`
+          + `MR：${task.mrUrl || '未创建'}；流水线：${task.pipelineStatus || '未知'}；阻塞：${task.blockedReason || '无'}。\n`
+          + `自测：${tests.length} 项（通过 ${passed}，失败 ${failed}）；提测摘要：${task.handoffSummary || '未填写'}。`,
+        )
+      },
+    ))
+
+    sub.tools.register(defineTool(
+      'workbench_dev_summary',
+      '保存开发说明和自测结果，为提测做准备。只记录命令执行结果，不自动执行命令。summary 会用于完成开发并通知测试角色；selfTests 会按命令覆盖更新，每个任务最多保留 20 项。',
+      {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          requirement: { type: 'string', description: '需求编号；省略则取当前会话绑定的需求' },
+          platformId: { type: 'string', description: '已认领的平台 id' },
+          summary: { type: 'string', description: '实现说明、影响范围、风险和注意事项，最多 6000 字' },
+          selfTests: {
+            type: 'array', maxItems: 20,
+            items: {
+              type: 'object', additionalProperties: false,
+              properties: {
+                command: { type: 'string', description: '实际执行的自测命令' },
+                status: { type: 'string', enum: ['passed', 'failed', 'skipped'] },
+                output: { type: 'string', description: '关键结果或失败原因，最多 4000 字' },
+              },
+              required: ['command', 'status'],
+            },
+          },
+        },
+        required: ['platformId', 'summary'],
+      },
+      async (args, exec) => {
+        const actorId = actorIdFromExec(local, exec)
+        const { requirement } = await requirementForExec(local, actorId, args, exec)
+        const platformId = cleanDevText(args?.platformId, 200)
+        const tests = Array.isArray(args?.selfTests) ? args.selfTests.map(item => ({
+          command: cleanDevText(item?.command, 500),
+          status: cleanDevText(item?.status, 20),
+          output: cleanDevText(item?.output, 4000),
+        })) : []
+        const result = await recordDevSelfTests(actorId, requirement, platformId, tests)
+        const task = result.requirement.devTasks.find(item => item.platformId === platformId)
+        return toolOutput(`已保存 ${task?.selfTests?.length ?? 0} 项自测结果。完成开发时请填写最终提测摘要。`)
+      },
+    ))
+
+    sub.tools.register(defineTool(
+      'workbench_dev_blocker',
+      '记录或清除开发阻塞。阻塞会展示在需求页开发卡片上；提测成功时自动清除。仅在用户明确说明被阻塞或阻塞已解决时调用。',
+      {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          requirement: { type: 'string', description: '需求编号；省略则取当前会话绑定的需求' },
+          platformId: { type: 'string', description: '已认领的平台 id' },
+          reason: { type: 'string', description: '阻塞原因；留空表示清除阻塞' },
+        },
+        required: ['platformId'],
+      },
+      async (args, exec) => {
+        const actorId = actorIdFromExec(local, exec)
+        const { requirement } = await requirementForExec(local, actorId, args, exec)
+        const reason = cleanDevText(args?.reason, 1000)
+        const result = await setDevBlocker(actorId, requirement, cleanDevText(args?.platformId, 200), reason)
+        const task = result.requirement.devTasks.find(item => item.platformId === args?.platformId)
+        return toolOutput(reason === '' ? '已清除开发阻塞。' : `已记录开发阻塞：${task?.blockedReason || reason}`)
+      },
+    ))
+
+    sub.tools.register(defineTool(
       'workbench_dev_action',
-      '开发阶段操作：claim 认领某端开发（可填预计工期/结束日期，留空待定）；start 开始开发（未认领时自动认领并记录开始时间）；finish 完成开发（接了 GitLab 时创建合并请求）；reopen 重新打开开发。认领不受其他端或测试进度限制。',
+      '开发阶段操作：claim 认领某端开发（可填预计工期/结束日期，留空待定）；start 开始开发（未认领时自动认领并记录开始时间）；finish 完成开发并提测（接了 GitLab 时创建合并请求）；reopen 重新打开开发。认领不受其他端或测试进度限制。finish 前必须先调用 workbench_dev_setup 绑定仓库，并用 workbench_dev_summary 记录自测结果；finish 的 handoffSummary 为必填提测摘要，自测结果也可随 finish 一起提交。',
       {
         type: 'object',
         additionalProperties: false,
@@ -366,7 +484,9 @@ export function registerTools(ctx, local) {
           estimateDays: { type: 'number', minimum: 0.1, maximum: 365, description: 'claim 时的预计工期（人天），可留空' },
           endDate: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'claim 时的预计结束日期 YYYY-MM-DD；和人天同时给时以人天为准' },
           clearEstimate: { type: 'boolean', description: 'claim 时清空工期，改为待定' },
-          note: { type: 'string', description: '完成开发备注' },
+          note: { type: 'string', description: '完成开发备注；finish 时可作为提测摘要的兼容写法' },
+          handoffSummary: { type: 'string', description: 'finish 时必填：实现说明、影响范围、自测结论和风险，用于提测通知' },
+          selfTests: { type: 'array', maxItems: 20, items: { type: 'object', additionalProperties: false, properties: { command: { type: 'string' }, status: { type: 'string', enum: ['passed', 'failed', 'skipped'] }, output: { type: 'string' } }, required: ['command', 'status'] }, description: 'finish 时可一并提交的自测结果' },
           actualDays: { type: 'number', description: 'finish 时填写实际投入人天（可选，不填按开始到完成时间推算）' },
           blockedReason: { type: 'string', description: 'finish 时填写阻塞原因/超时说明（可选，用于估时偏差复盘）' },
         },
@@ -391,7 +511,7 @@ export function registerTools(ctx, local) {
           path = 'dev-start'
         } else if (action === 'finish') {
           path = 'dev-finish'
-          body = { ...base, note: args?.note, actualDays: args?.actualDays, blockedReason: args?.blockedReason }
+          body = { ...base, note: args?.note, handoffSummary: args?.handoffSummary, selfTests: args?.selfTests, actualDays: args?.actualDays, blockedReason: args?.blockedReason }
         } else if (action === 'reopen') {
           path = 'dev-reopen'
         } else {

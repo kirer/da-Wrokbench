@@ -11,6 +11,7 @@ import { PREVIEW_TICKET_TTL_MS, mintPreviewTicket, verifyPreviewTicket, revokePr
 import { folderPathFor, decorateRequirement, decorateState, findMappedRecord, findSessionOwner, removeRequirementFolders, forgetRequirementLocalState } from './state.js'
 import { syncWorkspaceFiles, ensureRequirementFolderFor, DESIGN_PREVIEW_TYPES, inlinePreviewAssets, sendDesignPreview, codeBrowserDenied, CODE_PREVIEW_MAX_BYTES, prepareDesignDelivery, PROTOTYPE_ARTIFACT_KIND } from './ops.js'
 import { noteActiveWorkbenchUser, syncPublishedSkills, invalidatePublishedSkillsCache } from './skills.js'
+import { setupDevWorkspace, inspectDevWorkspace, cleanDevText, validWorkspacePath } from './dev.js'
 
 export function publicErrorMessage(reason, fallback) {
   if (Number.isInteger(reason?.status)) {
@@ -398,6 +399,63 @@ export function makeRoute(local, hostCtx = null) {
         } catch {
           return json(res, 404, { error: '路径读不到' })
         }
+      }
+
+      // 首次认领开发时绑定 Git 仓库。只保存相对需求目录的路径；本机绝对路径
+      // 留在 BFF 的 Git 检查结果里，不写入团队服务端或跨设备同步。
+      if (req.method === 'GET' && route === '/dev-workspace') {
+        const requirementId = url.searchParams.get('requirementId') || ''
+        const platformId = url.searchParams.get('platformId') || ''
+        if (requirementId === '' || platformId === '') return json(res, 400, { error: '缺少需求 ID 或平台 ID' })
+        const stateData = await serverState(session.token)
+        const requirement = (stateData.requirements || []).find(item => item.id === requirementId)
+        const task = (requirement?.devTasks || []).find(item => item.platformId === platformId)
+        if (!requirement || !task) return json(res, 404, { error: '开发任务不存在' })
+        if (task.assigneeId !== userId && !(session.user.roles ?? []).some(role => ['lead', 'admin'].includes(role))) {
+          return json(res, 403, { error: '只有开发负责人或管理员可以查看开发工作区' })
+        }
+        try {
+          const workspace = await inspectDevWorkspace(local, userId, stateData, requirement, task)
+          // 容器里的网页不能打开宿主机目录；本机 DSH 才返回用于打开工作区的路径。
+          if (!isLoopbackRequest(req)) delete workspace.localPath
+          return json(res, 200, { workspace })
+        } catch (reason) {
+          return json(res, reason.status ?? 404, { error: reason.message, unconfigured: true })
+        }
+      }
+      if (req.method === 'POST' && route === '/dev-workspace') {
+        const body = await readJson(req)
+        const requirementId = cleanDevText(body.requirementId, 200)
+        const platformId = cleanDevText(body.platformId, 200)
+        if (requirementId === '' || platformId === '') return json(res, 400, { error: '缺少需求 ID 或平台 ID' })
+        const stateData = await serverState(session.token)
+        const requirement = (stateData.requirements || []).find(item => item.id === requirementId)
+        if (!requirement) return json(res, 404, { error: '需求不存在' })
+        const task = (requirement.devTasks || []).find(item => item.platformId === platformId)
+        if (!task) return json(res, 404, { error: '开发任务不存在' })
+        if (task.assigneeId !== userId && !(session.user.roles ?? []).some(role => ['lead', 'admin'].includes(role))) {
+          return json(res, 403, { error: '只有开发负责人或管理员可以配置开发工作区' })
+        }
+        const workspacePath = cleanDevText(body.workspacePath, 500).replace(/\\/g, '/')
+        if (!validWorkspacePath(workspacePath)) return json(res, 400, { error: '仓库路径必须是需求目录下的相对路径，且不能包含隐藏目录' })
+        const result = await setupDevWorkspace(local, userId, requirement, platformId, workspacePath, body.branch)
+        return json(res, 200, { requirement: result.requirement })
+      }
+
+      if (req.method === 'POST' && (route === '/dev-self-tests' || route === '/dev-blocker')) {
+        const body = await readJson(req)
+        const requirementId = cleanDevText(body.requirementId, 200)
+        const platformId = cleanDevText(body.platformId, 200)
+        if (requirementId === '' || platformId === '') return json(res, 400, { error: '缺少需求 ID 或平台 ID' })
+        const stateData = await serverState(session.token)
+        if (!(stateData.requirements || []).some(item => item.id === requirementId)) return json(res, 404, { error: '需求不存在' })
+        const payload = route === '/dev-self-tests'
+          ? { platformId, tests: Array.isArray(body.tests) ? body.tests.slice(0, 20).map(item => ({ command: cleanDevText(item.command, 500), status: cleanDevText(item.status, 20), output: cleanDevText(item.output, 4000) })) : [] }
+          : { platformId, reason: cleanDevText(body.reason, 1000) }
+        const result = await serverJson(`/requirements/${encodeURIComponent(requirementId)}/${route.slice(1)}`, {
+          method: 'POST', token: session.token, body: payload,
+        })
+        return json(res, 200, { requirement: result.requirement })
       }
 
       // 浏览器在打开某个 DSH 会话时认领它。之后这个会话里的工具/命令只代表
